@@ -1,0 +1,14 @@
+[Unit]
+Description=omni-dl socket (Cloudflare tunnel -> yt-dlp server)
+
+[Socket]
+# Loopback only: cloudflared on this machine is the only client.
+ListenStream=127.0.0.1:8787
+NoDelay=true
+# Accepted connections belong to this unit's cgroup, so these rules (not the
+# service's internet-only rules) govern the cloudflared <-> server traffic.
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+[Install]
+WantedBy=sockets.target

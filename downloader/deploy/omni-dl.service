@@ -1,0 +1,64 @@
+[Unit]
+Description=omni-dl yt-dlp download server
+Requires=omni-dl.socket
+After=omni-dl.socket network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=omni-dl
+Group=omni-dl
+EnvironmentFile=/etc/omni-dl/omni-dl.env
+ExecStart=/opt/omni-dl/omni-dl
+Restart=on-failure
+RestartSec=5
+CacheDirectory=omni-dl
+CacheDirectoryMode=0750
+UMask=0027
+
+# --- Always lose to the trading bot -------------------------------------
+# Docker containers run at CPUWeight/IOWeight 100, so under contention the
+# bot gets 5x the share. Hard caps stop a big merge from eating the machine.
+Nice=10
+CPUWeight=20
+CPUQuota=400%
+IOWeight=20
+MemoryHigh=2G
+MemoryMax=3G
+MemorySwapMax=512M
+TasksMax=256
+# If memory ever runs out, the kernel kills this first.
+OOMScoreAdjust=900
+
+# --- Network: public internet only (kernel-enforced, covers yt-dlp, ffmpeg,
+# deno and every redirect). No localhost (FreqUI :9870), LAN, router,
+# Tailscale peers or Docker networks.
+IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 fc00::/7
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The system resolver is the router (192.168.0.1), which is denied above.
+BindReadOnlyPaths=/etc/omni-dl/resolv.conf:/etc/resolv.conf
+
+# --- Filesystem / privileges ---------------------------------------------
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+InaccessiblePaths=-/var/run/docker.sock -/run/docker.sock -/run/containerd -/var/lib/docker -/etc/omni-dl/tunnel.env
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

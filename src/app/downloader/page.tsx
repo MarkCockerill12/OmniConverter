@@ -1,11 +1,14 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { useWorkers } from "@/hooks/use-workers";
-import { Link as LinkIcon, Zap, Music, Video, Loader2, AlertCircle, Download } from "lucide-react";
-import { cn, downloadBlob } from "@/lib/utils";
+import { Link as LinkIcon, Zap, Music, Video, Loader2, AlertCircle, Download, X } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { PasswordGate } from "@/components/downloader/password-gate";
+import {
+  cancelJob, extract, formatBytes, formatDuration, getHealth, jobFileUrl, jobStatus, startJob,
+  type DownloadOption, type ExtractResult, type JobStatus,
+} from "@/lib/downloader-api";
 
 const PLATFORM_MAP: Record<string, { label: string, color: string, icon: string }> = {
   youtube:    { label: 'YouTube',    color: '#FF0000', icon: '▶' },
@@ -37,113 +40,155 @@ function detectPlatformFrontend(url: string) {
   }
 }
 
+type ServerState = "checking" | "online" | "busy" | "offline";
+
+const STAGE_LABEL: Record<string, string> = {
+  Merger: "Joining video and audio",
+  ExtractAudio: "Converting audio",
+  FixupM4a: "Finishing",
+  FixupM3u8: "Finishing",
+  MoveFiles: "Finishing",
+};
+
+function jobLabel(job: JobStatus): string {
+  switch (job.state) {
+    case "queued": return "Starting";
+    case "downloading": return job.part && job.part > 1 ? `Downloading (part ${job.part})` : "Downloading";
+    case "processing": return STAGE_LABEL[job.stage || ""] || "Processing";
+    case "done": return "Saving";
+    default: return job.state;
+  }
+}
+
+function jobPercent(job: JobStatus): number | null {
+  if (job.state === "done") return 100;
+  if (job.state !== "downloading" || !job.total) return null;
+  return Math.min(100, Math.round(((job.downloaded || 0) / job.total) * 100));
+}
+
+function triggerFileDownload(href: string) {
+  // The server answers with Content-Disposition: attachment, so this saves the
+  // file without leaving the page and without holding it in memory.
+  const a = document.createElement("a");
+  a.href = href;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 export default function DownloaderPage() {
-  const { scraperWorker } = useWorkers("scraper");
   const [isAuthorized, setIsAuthorized] = useState(false);
   const [url, setUrl] = useState("");
+  const [analyzedUrl, setAnalyzedUrl] = useState("");
   const [isScraping, setIsScraping] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<ExtractResult | null>(null);
   const [isAudioOnly, setIsAudioOnly] = useState(false);
+  const [server, setServer] = useState<ServerState>("checking");
+  const [job, setJob] = useState<JobStatus | null>(null);
+  const [jobName, setJobName] = useState("");
+  const pollRef = useRef<{ id: string; timer?: ReturnType<typeof setTimeout> } | null>(null);
 
-  
-  const [downloadState, setDownloadState] = useState({ active: false, progress: 0, filename: '' });
   const platform = detectPlatformFrontend(url);
   const pData = PLATFORM_MAP[platform] || PLATFORM_MAP.generic;
 
   useEffect(() => {
-    if (result && result.isAudioOnly) {
-      setIsAudioOnly(true);
-    }
-  }, [result]);
+    if (!isAuthorized) return;
+    let alive = true;
+    getHealth()
+      .then((h) => alive && setServer(h.accepting ? (h.running >= h.maxJobs ? "busy" : "online") : "busy"))
+      .catch(() => alive && setServer("offline"));
+    return () => { alive = false; };
+  }, [isAuthorized]);
 
-  // Pre-warm the Pi Scraper backend on page load if needed
-  useEffect(() => {
-    const proxyUrl = process.env.NEXT_PUBLIC_SCRAPER_API_URL || '/api/extract';
-    console.log('[Downloader] 🚀 Checking Pi Scraper status...');
-    // We can still keep a wake-up call for the Pi Go app if it's on a different port,
-    // but the local Next.js API route (/api/extract) doesn't need "waking up".
-    if (proxyUrl.startsWith('http')) {
-      const wakeUrl = proxyUrl.replace('/extract', '/wake');
-      fetch(wakeUrl, { method: 'GET' })
-        .then(res => {
-          if (res.ok) console.log('[Downloader] ✅ Pi Scraper is Ready!');
-        })
-        .catch(err => {
-          console.warn('[Downloader] ⚠️ Pi Scraper wake ping failed:', err);
-        });
-    }
+  const stopPolling = useCallback(() => {
+    if (pollRef.current?.timer) clearTimeout(pollRef.current.timer);
+    pollRef.current = null;
   }, []);
 
-  const handleScrape = async () => {
-    if (!url || !scraperWorker) return;
+  useEffect(() => stopPolling, [stopPolling]);
+
+  const analyze = async (target: string) => {
+    if (!target || isScraping) return;
     setIsScraping(true);
     setError(null);
     setResult(null);
+    try {
+      const res = await extract(target);
+      setResult(res);
+      setAnalyzedUrl(target);
+      setServer("online");
+      if (!res.isPlaylist && res.options.length > 0 && res.options.every((o) => o.kind === "audio")) setIsAudioOnly(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to analyze URL.");
+    } finally {
+      setIsScraping(false);
+    }
+  };
 
-    const handler = (e: MessageEvent) => {
-      const { type, result: res, error: err } = e.data;
-      if (type === 'SCRAPE_SUCCESS') {
-        setResult(res);
-        setIsScraping(false);
-        scraperWorker.removeEventListener('message', handler);
-      } else if (type === 'SCRAPE_ERROR') {
-        setError(err || "Failed to analyze URL.");
-        setIsScraping(false);
-        scraperWorker.removeEventListener('message', handler);
+  const poll = (id: string) => {
+    const tick = async () => {
+      if (pollRef.current?.id !== id) return;
+      try {
+        const status = await jobStatus(id);
+        if (pollRef.current?.id !== id) return;
+        setJob(status);
+        if (status.state === "done") {
+          stopPolling();
+          triggerFileDownload(jobFileUrl(id));
+          setTimeout(() => setJob((j) => (j?.id === id ? null : j)), 2500);
+          return;
+        }
+        if (status.state === "error" || status.state === "canceled") {
+          stopPolling();
+          setJob(null);
+          if (status.state === "error") setError(status.error || "The download failed.");
+          return;
+        }
+      } catch (err) {
+        stopPolling();
+        setJob(null);
+        setError(err instanceof Error ? err.message : "Lost contact with the download server.");
+        return;
       }
+      if (pollRef.current?.id === id) pollRef.current.timer = setTimeout(tick, 1000);
     };
+    pollRef.current = { id };
+    tick();
+  };
 
-    scraperWorker.addEventListener('message', handler);
-    const scraperApiUrl = process.env.NEXT_PUBLIC_SCRAPER_API_URL || '/api/extract';
-    scraperWorker.postMessage({ 
-      type: 'SCRAPE', 
-      payload: { 
-        url,
-        proxyUrl: scraperApiUrl
-      } 
-    });
+  const handleStart = async (option: DownloadOption) => {
+    if (!result || job) return;
+    setError(null);
+    try {
+      const status = await startJob(analyzedUrl, option.id);
+      setJob(status);
+      setJobName(`${result.title} · ${option.label}`);
+      poll(status.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start the download.");
+    }
+  };
+
+  const handleCancel = async () => {
+    const id = job?.id;
+    stopPolling();
+    setJob(null);
+    if (id) await cancelJob(id).catch(() => {});
   };
 
   const handleDownloadPlaylistVideo = (videoUrl: string) => {
     setUrl(videoUrl);
-    setTimeout(() => {
-      const btn = document.getElementById('analyze-btn');
-      if(btn) btn.click();
-    }, 100);
-  };
-
-  const handleDownload = async (downloadUrl: string, filename: string) => {
-    try {
-      setDownloadState({ active: true, progress: 0, filename });
-      
-      // Use local proxy to bypass CORS
-      const proxyUrl = `/api/proxy?url=${encodeURIComponent(downloadUrl)}`;
-      const res = await fetch(proxyUrl);
-      if (!res.ok || !res.body) throw new Error(`Proxy returned ${res.status}`);
-      const total = parseInt(res.headers.get('content-length') || '0', 10);
-      const reader = res.body.getReader();
-      const chunks: BlobPart[] = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value as BlobPart);
-        received += value.length;
-        if (total) setDownloadState(s => ({ ...s, progress: Math.round((received / total) * 100) }));
-      }
-      downloadBlob(new Blob(chunks), filename);
-    } catch (err) {
-      console.error("Download failed:", err);
-      alert("Download failed. See console for details.");
-    } finally {
-      setDownloadState({ active: false, progress: 100, filename: '' });
-    }
+    analyze(videoUrl);
   };
 
   if (!isAuthorized) {
     return <PasswordGate onAuthorized={() => setIsAuthorized(true)} />;
   }
+
+  const visibleOptions = (result?.options || []).filter((o) => (isAudioOnly ? o.kind === "audio" : true));
+  const percent = job ? jobPercent(job) : null;
 
   return (
     <main className="max-w-[1200px] mx-auto px-6 py-12">
@@ -152,32 +197,48 @@ export default function DownloaderPage() {
           Media <span className="text-[#e11d48]">Downloader.</span>
         </h1>
         <p className="text-lg text-neutral-400 max-w-2xl mx-auto">
-          Paste a link to scrape and download media from any platform. 
-          <span className="text-white font-bold block mt-2 tracking-widest uppercase text-xs">Youtube • Spotify • Twitter • Instagram</span>
+          Paste a link to download video or audio from almost any site.
+          <span className="text-white font-bold block mt-2 tracking-widest uppercase text-xs">Youtube • Twitter • Reddit • TikTok • SoundCloud</span>
         </p>
       </section>
 
       <section className="max-w-4xl mx-auto">
         <div className="bg-[#1f2228] rounded-[2.5rem] border border-white/10 shadow-2xl p-8 md:p-12">
-          
-          {/* Badge */}
-          <div className="mb-4 flex items-center justify-end">
-             <AnimatePresence>
-               {url && (
-                 <motion.div 
-                   initial={{ opacity: 0, scale: 0.9 }}
-                   animate={{ opacity: 1, scale: 1 }}
-                   exit={{ opacity: 0, scale: 0.9 }}
-                   className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider text-white border"
-                   style={{ borderColor: pData.color, backgroundColor: `${pData.color}20` }}
-                 >
-                   <span style={{ color: pData.color }}>{pData.icon}</span> {pData.label}
-                 </motion.div>
-               )}
-             </AnimatePresence>
+
+          {/* Server status + platform badge */}
+          <div className="mb-4 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.2em] text-neutral-500">
+              <span className={cn(
+                "w-2 h-2 rounded-full",
+                server === "online" && "bg-emerald-500",
+                server === "busy" && "bg-amber-500",
+                server === "offline" && "bg-red-500",
+                server === "checking" && "bg-neutral-500 animate-pulse",
+              )} />
+              {server === "online" && "Server online"}
+              {server === "busy" && "Server busy"}
+              {server === "offline" && "Server offline"}
+              {server === "checking" && "Checking server"}
+            </div>
+            <AnimatePresence>
+              {url && (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.9 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.9 }}
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider text-white border"
+                  style={{ borderColor: pData.color, backgroundColor: `${pData.color}20` }}
+                >
+                  <span style={{ color: pData.color }}>{pData.icon}</span> {pData.label}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
 
-          <div className="relative mb-8 group">
+          <form
+            className="relative mb-8 group"
+            onSubmit={(e) => { e.preventDefault(); analyze(url.trim()); }}
+          >
             <div className="absolute left-6 top-1/2 -translate-y-1/2">
               {isScraping ? (
                 <Loader2 className="w-6 h-6 text-[#e11d48] animate-spin" />
@@ -185,29 +246,30 @@ export default function DownloaderPage() {
                 <LinkIcon className="w-6 h-6 text-neutral-500 group-focus-within:text-[#e11d48] transition-colors" />
               )}
             </div>
-            <input 
-              type="text" 
+            <input
+              type="text"
               placeholder="Paste URL here (e.g. https://youtube.com/watch?v=...)"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               className="w-full h-20 pl-16 pr-40 bg-black/20 border border-white/5 rounded-2xl focus:outline-none focus:ring-4 focus:ring-[#e11d48]/10 focus:border-[#e11d48] transition-all text-xl font-medium"
             />
-            <button 
+            <button
               id="analyze-btn"
-              onClick={handleScrape}
-              disabled={!url || isScraping}
+              type="submit"
+              disabled={!url.trim() || isScraping}
               className="absolute right-3 top-3 bottom-3 px-8 bg-[#e11d48] hover:bg-[#be123c] rounded-xl font-black uppercase tracking-widest text-sm disabled:opacity-50 transition-all flex items-center gap-2"
             >
               Analyze <Zap className="w-4 h-4 fill-white" />
             </button>
-          </div>
+          </form>
 
           <div className="flex items-center justify-end mb-12">
             {/* Audio Toggle */}
             <div className="flex items-center gap-3">
               <span className="text-xs font-bold uppercase tracking-wider text-neutral-400">Audio Only</span>
-              <button 
+              <button
                 onClick={() => setIsAudioOnly(!isAudioOnly)}
+                aria-pressed={isAudioOnly}
                 className={cn(
                   "w-12 h-6 rounded-full transition-colors relative",
                   isAudioOnly ? "bg-[#e11d48]" : "bg-white/10"
@@ -223,32 +285,46 @@ export default function DownloaderPage() {
 
           {/* Download Progress */}
           <AnimatePresence>
-             {downloadState.active && (
-               <motion.div 
-                 initial={{ opacity: 0, height: 0 }}
-                 animate={{ opacity: 1, height: 'auto' }}
-                 exit={{ opacity: 0, height: 0 }}
-                 className="mb-8 overflow-hidden"
-               >
-                 <div className="bg-white/5 border border-white/10 rounded-xl p-4">
-                   <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider mb-2">
-                     <span className="text-neutral-300">Downloading {downloadState.filename}</span>
-                     <span className="text-[#e11d48]">{downloadState.progress}%</span>
-                   </div>
-                   <div className="w-full bg-black/40 h-2 rounded-full overflow-hidden">
-                     <div 
-                       className="bg-[#e11d48] h-full transition-all duration-300"
-                       style={{ width: `${downloadState.progress}%` }}
-                     />
-                   </div>
-                 </div>
-               </motion.div>
-             )}
+            {job && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                exit={{ opacity: 0, height: 0 }}
+                className="mb-8 overflow-hidden"
+              >
+                <div className="bg-white/5 border border-white/10 rounded-xl p-4">
+                  <div className="flex items-center justify-between gap-4 text-xs font-bold uppercase tracking-wider mb-2">
+                    <span className="text-neutral-300 truncate">{jobLabel(job)} · {jobName}</span>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-[#e11d48]">
+                        {percent !== null ? `${percent}%` : <Loader2 className="w-4 h-4 animate-spin" />}
+                      </span>
+                      {job.state !== "done" && (
+                        <button onClick={handleCancel} aria-label="Cancel download" className="text-neutral-500 hover:text-white">
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="w-full bg-black/40 h-2 rounded-full overflow-hidden">
+                    <div
+                      className={cn("bg-[#e11d48] h-full transition-all duration-300", percent === null && "animate-pulse")}
+                      style={{ width: `${percent ?? 100}%`, opacity: percent === null ? 0.4 : 1 }}
+                    />
+                  </div>
+                  {job.state === "downloading" && !!job.speed && (
+                    <p className="mt-2 text-[10px] text-neutral-500 font-bold uppercase tracking-wider">
+                      {formatBytes(job.downloaded)}{job.total ? ` of ${formatBytes(job.total)}` : ""} · {formatBytes(job.speed)}/s
+                    </p>
+                  )}
+                </div>
+              </motion.div>
+            )}
           </AnimatePresence>
 
           <AnimatePresence mode="wait">
             {error && (
-              <motion.div 
+              <motion.div
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 className="p-6 bg-red-500/10 border border-red-500/20 rounded-2xl flex items-center gap-4 text-red-400 mb-8"
@@ -259,7 +335,7 @@ export default function DownloaderPage() {
             )}
 
             {result && (
-              <motion.div 
+              <motion.div
                 initial={{ opacity: 0, scale: 0.98 }}
                 animate={{ opacity: 1, scale: 1 }}
                 className="p-8 bg-black/20 rounded-3xl border border-white/5"
@@ -271,21 +347,24 @@ export default function DownloaderPage() {
                         {result.thumbnail && <img src={result.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" className="w-full h-full object-cover" />}
                       </div>
                       <div>
-                        <h3 className="text-2xl font-black tracking-tight uppercase italic line-clamp-1">{result.title}</h3>
-                        <p className="text-[#e11d48] font-bold text-sm">{result.videos.length} Videos</p>
+                        <h3 className="text-2xl font-black tracking-tight uppercase italic line-clamp-1">{result.title || "Playlist"}</h3>
+                        <p className="text-[#e11d48] font-bold text-sm">{result.entries?.length || 0} Videos</p>
                       </div>
                     </div>
-                    
+
                     <div className="max-h-[400px] overflow-y-auto pr-2 space-y-3 custom-scrollbar">
-                      {result.videos.map((vid: any, idx: number) => (
-                        <div key={idx} className="flex gap-4 p-3 bg-white/5 hover:bg-white/10 transition-colors rounded-xl border border-white/5 items-center">
-                          <img src={vid.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" className="w-24 aspect-video object-cover rounded-lg" />
-                          <div className="flex-1">
+                      {(result.entries || []).map((vid, idx) => (
+                        <div key={vid.url + idx} className="flex gap-4 p-3 bg-white/5 hover:bg-white/10 transition-colors rounded-xl border border-white/5 items-center">
+                          {vid.thumbnail
+                            ? <img src={vid.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" className="w-24 aspect-video object-cover rounded-lg" />
+                            : <div className="w-24 aspect-video rounded-lg bg-neutral-800" />}
+                          <div className="flex-1 min-w-0">
                             <h4 className="font-bold line-clamp-1 text-sm">{vid.title}</h4>
-                            <p className="text-xs text-neutral-500 font-medium mt-1">{vid.duration}</p>
+                            <p className="text-xs text-neutral-500 font-medium mt-1">{formatDuration(vid.duration)}</p>
                           </div>
-                          <button 
+                          <button
                             onClick={() => handleDownloadPlaylistVideo(vid.url)}
+                            aria-label={`Open ${vid.title}`}
                             className="p-3 bg-[#e11d48] rounded-xl flex items-center justify-center hover:bg-[#be123c] shrink-0 transition-transform hover:scale-105 active:scale-95"
                           >
                             <Download className="w-4 h-4 text-white" />
@@ -310,55 +389,45 @@ export default function DownloaderPage() {
                         </div>
                       </div>
                     </div>
-                    
+
                     <div className="flex-1 w-full">
                       <h3 className="text-xl font-black tracking-tight mb-2 uppercase italic line-clamp-2">{result.title}</h3>
-                      <p className="text-neutral-500 font-bold mb-6 tracking-widest text-xs uppercase">Duration: {result.duration}</p>
-                      
-                      {result.audioUrl && !isAudioOnly && (
-                         <div className="mb-4 p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg text-xs text-blue-400 flex items-start gap-2">
-                           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                           <p>This video separates audio and video streams. Download both and use the Converter tab to merge them, or switch to Audio Only.</p>
-                         </div>
-                      )}
+                      <p className="text-neutral-500 font-bold mb-6 tracking-widest text-xs uppercase">
+                        {[result.uploader, formatDuration(result.duration) && `Duration: ${formatDuration(result.duration)}`].filter(Boolean).join(" · ")}
+                      </p>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {result.formats
-                          .filter((fmt: any) => {
-                            if (isAudioOnly) return fmt.hasAudio && !fmt.hasVideo;
-                            return true;
-                          })
-                          .map((fmt: any, i: number) => {
-                            const isSeparateVideo = fmt.hasVideo && !fmt.hasAudio && result.audioUrl;
-                            
-                            return (
-                              <button 
-                                key={fmt.url + i} 
-                                onClick={() => {
-                                  const ext = fmt.ext || (isAudioOnly ? 'mp3' : 'mp4');
-                                  handleDownload(fmt.url, `${result.title.slice(0, 30).replace(/[^a-z0-9]/gi, '_').toLowerCase()}.${ext}`);
-                                }}
-                                className="p-4 bg-white/5 hover:bg-[#e11d48] rounded-xl border border-white/5 transition-all text-left group flex items-center justify-between"
-                              >
-                                <div>
-                                  <p className="text-[10px] font-black uppercase tracking-[0.2em] text-neutral-500 group-hover:text-white/70 mb-1">
-                                    {isAudioOnly ? 'Audio Format' : 'Video Format'}
-                                  </p>
-                                  <p className="font-bold group-hover:text-white text-sm">
-                                    {fmt.format_note || fmt.ext || 'Download'}
-                                  </p>
-                                  {isSeparateVideo && <p className="text-[10px] text-yellow-500 mt-1">Video Only (No Audio)</p>}
-                                </div>
-                                <Download className="w-4 h-4 text-neutral-400 group-hover:text-white" />
-                              </button>
-                            );
-                        })}
-                        {isAudioOnly && result.formats.filter((f: any) => f.hasAudio && !f.hasVideo).length === 0 && (
-                          <div className="col-span-2 text-center p-4 border border-white/5 border-dashed rounded-xl text-neutral-500 text-sm">
-                            No dedicated audio formats found.
-                          </div>
-                        )}
-                      </div>
+                      {result.isLive ? (
+                        <div className="p-4 border border-white/5 border-dashed rounded-xl text-neutral-500 text-sm">
+                          Live streams can&apos;t be downloaded. Try again once the stream has ended.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {visibleOptions.map((opt) => (
+                            <button
+                              key={opt.id}
+                              onClick={() => handleStart(opt)}
+                              disabled={!!job}
+                              className="p-4 bg-white/5 hover:bg-[#e11d48] rounded-xl border border-white/5 transition-all text-left group flex items-center justify-between disabled:opacity-40 disabled:hover:bg-white/5"
+                            >
+                              <div>
+                                <p className="text-[10px] font-black uppercase tracking-[0.2em] text-neutral-500 group-hover:text-white/70 mb-1">
+                                  {opt.kind === "audio" ? "Audio" : "Video"} · {opt.ext.toUpperCase()}
+                                </p>
+                                <p className="font-bold group-hover:text-white text-sm">{opt.label}</p>
+                                {!!opt.approxBytes && (
+                                  <p className="text-[10px] text-neutral-500 group-hover:text-white/70 mt-1">~{formatBytes(opt.approxBytes)}</p>
+                                )}
+                              </div>
+                              <Download className="w-4 h-4 text-neutral-400 group-hover:text-white" />
+                            </button>
+                          ))}
+                          {visibleOptions.length === 0 && (
+                            <div className="col-span-2 text-center p-4 border border-white/5 border-dashed rounded-xl text-neutral-500 text-sm">
+                              {isAudioOnly ? "No audio found for this link." : "Nothing downloadable found for this link."}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -370,7 +439,7 @@ export default function DownloaderPage() {
 
       <section className="mt-32 grid grid-cols-2 md:grid-cols-4 gap-4 opacity-50 grayscale hover:opacity-100 transition-opacity">
         <PlatformIcon name="YouTube" icon="▶" color="#FF0000" />
-        <PlatformIcon name="Spotify" icon="♪" color="#1DB954" />
+        <PlatformIcon name="SoundCloud" icon="☁" color="#FF5500" />
         <PlatformIcon name="Twitter" icon="𝕏" color="#1DA1F2" />
         <PlatformIcon name="TikTok" icon="♫" color="#69C9D0" />
       </section>

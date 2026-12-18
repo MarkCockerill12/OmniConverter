@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useStore } from "@/lib/store";
 
-export type WorkerKind = "media" | "scraper" | "nintendo";
+export type WorkerKind = "media" | "nintendo";
 
 /**
  * Workers are expensive singletons (the media worker alone streams a ~30 MB
@@ -23,17 +23,6 @@ function spawn(kind: WorkerKind): Worker {
         }
       });
       worker.postMessage({ type: "INIT" });
-      return worker;
-    }
-    case "scraper": {
-      const worker = new Worker(new URL("../workers/scraper.worker.ts", import.meta.url), { type: "module" });
-      worker.addEventListener("message", (e: MessageEvent) => {
-        if (e.data?.type === "INIT_SUCCESS") useStore.getState().setScraperReady(true);
-      });
-      worker.postMessage({
-        type: "INIT",
-        payload: { proxyUrl: process.env.NEXT_PUBLIC_SCRAPER_API_URL || "/api/extract" },
-      });
       return worker;
     }
     case "nintendo":
@@ -67,7 +56,6 @@ export function useWorkers(...kinds: WorkerKind[]) {
 
   return {
     mediaWorker: workers.media ?? null,
-    scraperWorker: workers.scraper ?? null,
     nintendoWorker: workers.nintendo ?? null,
   };
 }

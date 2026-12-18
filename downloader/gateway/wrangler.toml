@@ -1,0 +1,27 @@
+name = "omni-dl"
+main = "index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+ALLOWED_ORIGINS = "https://omniconverter.vercel.app,http://localhost:3000"
+# Vercel preview deployments of this project.
+ALLOWED_ORIGIN_PATTERN = "^https://omniconverter(-[a-z0-9-]+)?-markcockerill12s-projects\\.vercel\\.app$"
+
+# Laptop yt-dlp server, reached through the "omni-dl" Cloudflare Tunnel.
+[[vpc_services]]
+binding = "LAPTOP"
+service_id = "01a1f12e-29c8-7a70-a35b-1ac9e0e3b71f"
+remote = true
+
+# Per-visitor limit on analyse/start requests (the server also allows one
+# running download per visitor and two in total).
+[[ratelimits]]
+name = "LIMITER"
+namespace_id = "7301"
+simple = { limit = 20, period = 60 }
+
+[observability]
+enabled = true
+
+# Secret (not in this file): OMNI_KEY — `wrangler secret put OMNI_KEY`

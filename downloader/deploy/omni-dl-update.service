@@ -1,0 +1,24 @@
+[Unit]
+Description=Update yt-dlp and deno for omni-dl
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Running jobs keep their old process; each new job starts the new binary,
+# so nothing is restarted and no download is interrupted.
+ExecStart=/opt/omni-dl/bin/yt-dlp --update-to stable
+ExecStart=-/opt/omni-dl/bin/deno upgrade --quiet
+Environment=HOME=/var/cache/omni-dl-update
+CacheDirectory=omni-dl-update
+Nice=15
+CPUWeight=10
+IOWeight=10
+MemoryMax=1G
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7
+BindReadOnlyPaths=/etc/omni-dl/resolv.conf:/etc/resolv.conf
+ProtectSystem=strict
+ReadWritePaths=/opt/omni-dl/bin
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

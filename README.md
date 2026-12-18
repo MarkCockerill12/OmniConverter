@@ -55,20 +55,21 @@ Share GIF, Podcast MP3, Web image, Thumbnail).
 
 ---
 
-## 🏗️ The 3-Tier Architecture
-
-Omni is designed to be highly resilient and cost-effective by distributing tasks across three distinct layers:
+## 🏗️ Architecture
 
 1.  **The Frontend (Vercel)**
-    - Next.js 15 application hosting the UI. Every conversion is client-side; the
-      only server routes are `/api/extract` (yt-dlp fallback) and `/api/proxy`
-      (CORS passthrough for media downloads).
-2.  **The Edge Router (Cloudflare Workers)**
-    - Located in `/cloudflare-proxy`.
-    - Acts as a stateless middleware to bypass CORS, protect backend IPs, and perform lightweight extraction for platforms like Reddit and Spotify.
-3.  **The Extraction Engine (Raspberry Pi / Go)**
-    - Located in `/pi-scraper`.
-    - A high-performance Go server wrapping `yt-dlp`. By running on local hardware (like a Raspberry Pi), it avoids the IP blacklists common to cloud data centers.
+    - Next.js 15, fully static. Every conversion runs in the browser; there are no server routes.
+2.  **The Download Server (home laptop, `/downloader`)**
+    - `downloader/server`: Go service that runs `yt-dlp` + `ffmpeg` (joins YouTube's separate
+      video and audio streams), with a job queue, progress and per-visitor limits.
+    - `downloader/gateway`: Cloudflare Worker (`omni-dl.*.workers.dev`), the only public entry point.
+      It reaches the laptop through **Workers VPC** and a Cloudflare Tunnel, so the laptop has no open
+      ports and needs no domain.
+    - `downloader/deploy`: hardened systemd units, firewall rule, daily yt-dlp updater, install script.
+      The service runs at low priority behind kernel-level network rules so it cannot touch anything
+      else on the machine (see `downloader/README.md`).
+3.  **Legacy**: `/cloudflare-proxy` (old Worker extractor) and `/pi-scraper` (old Pi server) are no
+    longer used by the site.
 
 ---
 
@@ -92,27 +93,14 @@ UV and texture-decode regressions that still "look like a model".
 
 | Variable | Purpose |
 | --- | --- |
-| `NEXT_PUBLIC_SCRAPER_API_URL` | Pi/Cloudflare extract endpoint. Falls back to the local `/api/extract` route. |
-| `NEXT_PUBLIC_CLOUDFLARE_PROXY_URL` | Deployed Cloudflare Worker URL. |
-| `YT_DLP_PATH` | Optional path to a local `yt-dlp` binary used by `/api/extract`. Resolved from `PATH` when unset. |
+| `NEXT_PUBLIC_DOWNLOADER_API_URL` | Optional. Download gateway URL; defaults to the deployed `omni-dl` Worker. |
 
 ---
 
 ## 🚀 Deployment Instructions
 
-### 1. The Extraction Backend (Go)
-1. Build and run the Go server in the `/pi-scraper` directory on your local server or Raspberry Pi.
-2. Expose the port (default `8080`) to the internet (e.g., via Cloudflare Tunnel).
-3. Follow the details in `/pi-scraper/DEPLOYMENT.md`.
+### 1. The Download Server
+See [`downloader/README.md`](downloader/README.md).
 
-### 2. The Edge Proxy (Cloudflare)
-1. Navigate to `/cloudflare-proxy`.
-2. Run `npx wrangler secret put BACKEND_API_URL` and provide your scraper URL.
-3. Run `npx wrangler deploy` to push the worker to the Cloudflare Edge network.
-
-### 3. The Frontend (Vercel)
-1. Connect your GitHub repository to Vercel.
-2. Under Environment Variables, add:
-   - `NEXT_PUBLIC_CLOUDFLARE_PROXY_URL`: The URL of your deployed Cloudflare Worker.
-   - `NEXT_PUBLIC_SCRAPER_API_URL`: Your scraper endpoint.
-3. Deploy!
+### 2. The Frontend (Vercel)
+Connect the GitHub repository to Vercel and deploy. No environment variables are required.
