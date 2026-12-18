@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { PasswordGate } from "@/components/downloader/password-gate";
 import {
   cancelJob, extract, formatBytes, formatDuration, getHealth, jobFileUrl, jobStatus, startJob,
-  AccessDeniedError, clearAccessKey,
+  AccessDeniedError, clearAccessToken,
   type DownloadOption, type ExtractResult, type JobStatus,
 } from "@/lib/downloader-api";
 
@@ -103,10 +103,10 @@ export default function DownloaderPage() {
     return () => { alive = false; };
   }, [isAuthorized]);
 
-  /** A refused key (changed or revoked) sends the visitor back to the gate. */
+  /** An expired or revoked sign-in sends the visitor back to the gate. */
   const fail = (err: unknown, fallback: string) => {
     if (err instanceof AccessDeniedError) {
-      clearAccessKey();
+      clearAccessToken();
       setIsAuthorized(false);
     } else {
       setError(err instanceof Error ? err.message : fallback);

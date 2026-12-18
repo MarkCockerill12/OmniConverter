@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Lock, ShieldAlert, Loader2, Eye, EyeOff, CheckCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { AccessDeniedError, getAccessKey, signIn } from "@/lib/downloader-api";
+import { AccessDeniedError, getAccessToken, signIn } from "@/lib/downloader-api";
 
 interface PasswordGateProps {
   onAuthorized: () => void;
@@ -20,9 +20,10 @@ export function PasswordGate({ onAuthorized }: PasswordGateProps) {
 
   useEffect(() => {
     // Check if device is already authorized
-    // The old browser-only gate left this flag behind.
+    // Left behind by earlier versions of this gate.
     localStorage.removeItem("omni_downloader_authorized");
-    if (getAccessKey()) {
+    localStorage.removeItem("omni_downloader_key");
+    if (getAccessToken()) {
       onAuthorized();
     } else {
       setIsLoading(false);
@@ -44,7 +45,7 @@ export function PasswordGate({ onAuthorized }: PasswordGateProps) {
       onAuthorized();
     } catch (err) {
       if (err instanceof AccessDeniedError) {
-        setError("Invalid decryption key. Please try again.");
+        setError("Invalid password. Please try again.");
         setPassword("");
       } else {
         setError(err instanceof Error ? err.message : "An error occurred during verification.");
@@ -86,7 +87,7 @@ export function PasswordGate({ onAuthorized }: PasswordGateProps) {
               Access <span className="text-[#e11d48]">Restricted.</span>
             </h1>
             <p className="text-sm text-neutral-400">
-              This media downloader module is protected. Enter the decryption key to access.
+              This media downloader module is protected. Enter the password to access.
             </p>
           </div>
 

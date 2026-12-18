@@ -2,8 +2,8 @@
 //
 // Browser -> this Worker (workers.dev) -> Workers VPC binding -> Cloudflare
 // Tunnel -> 127.0.0.1:8787 on the laptop. The laptop has no open ports and no
-// public hostname; this Worker is the only way in. It checks the visitor's access
-// key (secret ACCESS_KEY), then adds the key the server requires (secret
+// public hostname; this Worker is the only way in. It checks the visitor's
+// password (secret ACCESS_KEY), then adds the key the server requires (secret
 // OMNI_KEY) and the visitor's IP for the per-visitor limits.
 
 const ROUTES = [
@@ -31,25 +31,36 @@ function corsHeaders(origin) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Access-Key",
+    "Access-Control-Allow-Headers": "Content-Type, X-Access-Key, X-Access-Token",
     "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
 }
 
-// Digests are compared so the check takes the same time whatever was sent.
-async function hasAccess(request, env) {
-  if (!env.ACCESS_KEY) return false;
-  let sent;
-  try {
-    sent = decodeURIComponent(request.headers.get("X-Access-Key") || "");
-  } catch {
-    return false;
-  }
-  const digest = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+// The password is only ever accepted by /auth, which is rate limited. It returns
+// a signed, expiring token that every other call sends instead, so no other route
+// can be used to guess. Changing ACCESS_KEY invalidates every token.
+const TOKEN_DAYS = 90;
+const bytes = (s) => new TextEncoder().encode(s);
+
+async function passwordMatches(sent, env) {
+  const digest = (s) => crypto.subtle.digest("SHA-256", bytes(s));
   const [a, b] = await Promise.all([digest(sent), digest(env.ACCESS_KEY)]);
   return crypto.subtle.timingSafeEqual(a, b);
+}
+
+async function sign(expires, env) {
+  const key = await crypto.subtle.importKey("raw", bytes(env.ACCESS_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, bytes(`omni-dl:${expires}`));
+  return `${expires}.${[...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+async function validToken(token, env) {
+  const expires = Number(token.split(".")[0]);
+  if (!(expires > Date.now())) return false;
+  const [a, b] = [bytes(token), bytes(await sign(expires, env))];
+  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
 }
 
 function json(body, status, extra = {}) {
@@ -85,14 +96,20 @@ export default {
     const limited = async (name) => env.LIMITER && !(await env.LIMITER.limit({ key: `${name}:${ip}` })).success;
     const tooMany = () => json({ error: "Too many requests. Wait a minute and try again." }, 429, cors);
 
-    if (route.name !== "file" && route.name !== "health") {
-      // Sign-in attempts are limited before the key is looked at, so guesses stay slow.
-      if (route.name === "auth" && (await limited("auth"))) return tooMany();
-      if (!(await hasAccess(request, env))) {
-        if (route.name !== "auth" && (await limited("denied"))) return tooMany();
-        return json({ error: "Wrong or missing access key." }, 401, cors);
+    const denied = () => json({ error: "Wrong or missing password." }, 401, cors);
+    if (route.name === "auth") {
+      if (await limited("auth")) return tooMany();
+      let sent = "";
+      try {
+        sent = decodeURIComponent(request.headers.get("X-Access-Key") || "");
+      } catch {
+        return denied();
       }
-      if (route.name === "auth") return json({ ok: true }, 200, cors);
+      if (!env.ACCESS_KEY || !(await passwordMatches(sent, env))) return denied();
+      return json({ token: await sign(Date.now() + TOKEN_DAYS * 86400000, env) }, 200, cors);
+    }
+    if (route.name !== "file" && route.name !== "health") {
+      if (!env.ACCESS_KEY || !(await validToken(request.headers.get("X-Access-Token") || "", env))) return denied();
     }
     if ((route.name === "extract" || route.name === "create") && (await limited(route.name))) return tooMany();
 

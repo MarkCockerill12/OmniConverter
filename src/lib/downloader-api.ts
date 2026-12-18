@@ -57,24 +57,26 @@ export interface ServerHealth {
   accepting: boolean;
 }
 
-const KEY_STORAGE = "omni_downloader_key";
+const TOKEN_STORAGE = "omni_downloader_token";
 
-export const getAccessKey = () => localStorage.getItem(KEY_STORAGE);
-export const clearAccessKey = () => localStorage.removeItem(KEY_STORAGE);
+export const getAccessToken = () => localStorage.getItem(TOKEN_STORAGE);
+export const clearAccessToken = () => localStorage.removeItem(TOKEN_STORAGE);
 
-/** Thrown when the gateway refuses the access key. */
+/** Thrown when the gateway refuses the password or the sign-in has expired. */
 export class AccessDeniedError extends Error {}
 
-/** Checks a key with the gateway and remembers it on this device if accepted. */
-export async function signIn(key: string): Promise<void> {
-  await call("/auth", { method: "POST" }, key);
-  localStorage.setItem(KEY_STORAGE, key);
+/** Trades the password for a token and keeps only the token on this device. */
+export async function signIn(password: string): Promise<void> {
+  const { token } = await call<{ token: string }>("/auth", { method: "POST" }, password);
+  localStorage.setItem(TOKEN_STORAGE, token);
 }
 
-async function call<T>(path: string, init?: RequestInit, key = getAccessKey()): Promise<T> {
+async function call<T>(path: string, init?: RequestInit, password?: string): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body) headers["Content-Type"] = "application/json";
-  if (key) headers["X-Access-Key"] = encodeURIComponent(key);
+  const token = getAccessToken();
+  if (password) headers["X-Access-Key"] = encodeURIComponent(password);
+  else if (token) headers["X-Access-Token"] = token;
   let res: Response;
   try {
     res = await fetch(DOWNLOADER_API + path, {
