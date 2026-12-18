@@ -68,7 +68,11 @@ export interface PdfAnnotation {
   /** redact/edit: glyphs of the page's own text, as [show sequence, first, last] spans. */
   glyphs?: [number, number, number][];
   /** edit: the line as it was, where it sat and how it looked. */
-  source?: { x: number; y: number; size: number; text: string; color: string; font: string };
+  source?: {
+    x: number; y: number; size: number; text: string; color: string; font: string;
+    /** Per character of `text`: index into the expanded `glyphs`, or -1 for a gap that only positioning makes. */
+    map?: number[];
+  };
   /** edit: "match" reuses the line's own font when it has every character needed. */
   font?: "match" | "sans" | "serif" | "mono";
   bold?: boolean;

@@ -99,6 +99,10 @@ export interface Glyph {
   dir: [number, number];
   /** Visual width along the baseline and font size, in user space. */
   width: number;
+  /** Full displacement to the next glyph (with Tc/Tw), in user space. */
+  advance: number;
+  /** Bytes the character code takes in the show string. */
+  codeBytes: number;
   size: number;
   invisible: boolean;
   fill: Fill;
@@ -119,7 +123,8 @@ export interface StreamRun {
   bytes: Uint8Array;
   ops: Op[];
   resources?: PDFDict;
-  shows: { op: number; glyphs: Glyph[]; tfs: number; tc: number; tw: number; font: FontInfo | null }[];
+  /** `tlm`: the text line matrix after the operator, to reopen a text object there. */
+  shows: { op: number; glyphs: Glyph[]; tfs: number; tc: number; tw: number; font: FontInfo | null; tlm: Matrix }[];
   paths: { from: number; to: number; bbox: Rect | null; clip: boolean }[];
   images: { op: number; ctm: Matrix; stream?: PDFRawStream }[];
   forms: { op: number; stream: PDFRawStream; run: StreamRun }[];
@@ -182,7 +187,7 @@ export function interpretPage(lib: Lib, fonts: FontCache, page: PDFPage): Stream
 
     const show = (opIndex: number, items: Operand[]) => {
       const font = gs.font;
-      const record = { op: opIndex, glyphs: [] as Glyph[], tfs: gs.tfs, tc: gs.tc, tw: gs.tw, font };
+      const record = { op: opIndex, glyphs: [] as Glyph[], tfs: gs.tfs, tc: gs.tc, tw: gs.tw, font, tlm };
       out.shows.push(record);
       const mySeq = seq++;
       if (!font) return;
@@ -206,18 +211,19 @@ export function interpretPage(lib: Lib, fonts: FontCache, page: PDFPage): Stream
           const e = apply(trm, w || 0.001, 0);
           const len = Math.hypot(e[0] - o[0], e[1] - o[1]) || 1;
           const textToUser = mul(tm, gs.ctm);
+          const space = n === 1 && code === 32 ? gs.tw : 0;
+          const tx = (w * gs.tfs + gs.tc + space) * gs.th;
           font.used.add(code);
           record.glyphs.push({
             seq: mySeq, index: index++, code, unicode: font.unicode(code), font,
             bbox: boundsOf(quad),
             core: boundsOf([...apply(trm, 0, 0), ...apply(trm, w, 0), ...apply(trm, w, 0.6 * font.ascent), ...apply(trm, 0, 0.6 * font.ascent)]),
             origin: o, dir: [(e[0] - o[0]) / len, (e[1] - o[1]) / len],
-            width: w ? len : 0, size: Math.abs(gs.tfs) * Math.hypot(textToUser[2], textToUser[3]),
+            width: w ? len : 0, advance: tx * Math.hypot(textToUser[0], textToUser[1]), codeBytes: n, size: Math.abs(gs.tfs) * Math.hypot(textToUser[2], textToUser[3]),
             invisible: gs.tr === 3 || gs.tr === 7, fill: gs.fill,
             tm, ctm: gs.ctm, tfs: gs.tfs, tc: gs.tc, tw: gs.tw, th: gs.th, ts: gs.ts, tr: gs.tr, marks,
           });
-          const space = n === 1 && code === 32 ? gs.tw : 0;
-          tm = mul([1, 0, 0, 1, (w * gs.tfs + gs.tc + space) * gs.th, 0], tm);
+          tm = mul([1, 0, 0, 1, tx, 0], tm);
         }
       }
     };

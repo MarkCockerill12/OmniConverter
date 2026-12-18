@@ -4,9 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { cn } from "@/lib/utils";
 import type { PdfAnnotation } from "@/lib/formats";
-import type { PdfFontSummary, PdfTextRun } from "@/lib/conversion/pdf-text";
+import type { PdfFontSummary, PdfTextLine } from "@/lib/conversion/pdf-text";
 
-export type PdfTool = "select" | "text" | "edit" | "highlight" | "rect" | "redact" | "ink";
+export type PdfTool = "select" | "text" | "edit" | "highlight" | "rect" | "ink";
 type Point = { x: number; y: number };
 type Box = { x: number; y: number; width: number; height: number };
 export type NewAnnotation = Omit<PdfAnnotation, "id" | "page">;
@@ -162,16 +162,21 @@ interface PageStageProps {
   onMove: (id: string, dx: number, dy: number) => void;
   onUpdate: (id: string, next: Partial<PdfAnnotation>) => void;
   /** The page's own text, for the Edit text tool; undefined while it is being read. */
-  runs?: PdfTextRun[];
+  lines?: PdfTextLine[];
   fonts?: Record<string, PdfFontSummary>;
-  onEditRun: (run: PdfTextRun) => void;
+  onEditLine: (line: PdfTextLine) => void;
+  /** This page as it will be saved (a one-page document), once text edits exist. */
+  preview?: PDFDocumentProxy;
+  /** The preview shows the edits exactly as they are now. */
+  previewFresh: boolean;
 }
 
 /** The working page: the rendered PDF with an interactive annotation layer on top. */
 export function PageStage({
-  doc, index, rotate, maxWidth, annotations, tool, color, selectedId, onSelect, onAdd, onMove, onUpdate, runs, fonts, onEditRun,
+  doc, index, rotate, maxWidth, annotations, tool, color, selectedId, onSelect, onAdd, onMove, onUpdate, lines, fonts, onEditLine,
+  preview, previewFresh,
 }: PageStageProps) {
-  const { canvasRef, size, rendered } = usePageRender(doc, index, maxWidth);
+  const { canvasRef, size, rendered } = usePageRender(preview ?? doc, preview ? 0 : index, maxWidth);
   const { scale } = size;
   const drag = useRef<{ mode: "move" | "box" | "ink"; id?: string; last: Point } | null>(null);
   const [box, setBox] = useState<Box | null>(null);
@@ -196,9 +201,9 @@ export function PageStage({
       drag.current = hit ? { mode: "move", id: hit.id, last: p } : null;
     } else if (tool === "edit") {
       const edited = annotations.find((ann) => ann.type === "edit" && within(annotationBounds(ann), 1));
-      const run = runs?.find((r) => r.editable && within(r, 1));
+      const line = lines?.find((l) => l.editable && within(l, 1));
       if (edited) onSelect(edited.id);
-      else if (run) onEditRun(run);
+      else if (line) onEditLine(line);
       else onSelect(null);
     } else if (tool === "text") {
       onAdd({ type: "text", x: p.x, y: p.y - 8, width: 0, height: 0, text: "Text", size: 14, color });
@@ -230,8 +235,8 @@ export function PageStage({
     const state = drag.current;
     drag.current = null;
     if (state?.mode === "box" && box && box.width > 3 && box.height > 3) {
-      const type = tool === "highlight" ? "highlight" : tool === "redact" ? "redact" : "rect";
-      onAdd({ type, ...box, color: type === "redact" ? "#000000" : color });
+      // Cover deletes whatever is under the box from the file, in the colour picked.
+      onAdd({ type: tool === "highlight" ? "highlight" : "redact", ...box, color });
     }
     if (state?.mode === "ink" && stroke.length > 1) {
       const xs = stroke.map((p) => p.x);
@@ -248,7 +253,12 @@ export function PageStage({
   const selected = annotations.find((ann) => ann.id === selectedId);
   const inks = annotations.filter((ann) => ann.type === "ink");
   const edits = annotations.filter((ann) => ann.type === "edit" && ann.source);
-  const editedRuns = new Set(edits.map((ann) => ann.glyphs?.[0]?.slice(0, 2).join(":")));
+  const editedLines = new Set(edits.map((ann) => ann.glyphs?.[0]?.slice(0, 2).join(":")));
+  // Until the saved-page preview catches up, cover the line as it was and as it last rendered.
+  const maskOf = (ann: PdfAnnotation): Box => ({
+    x: Math.min(ann.source!.x, ann.x) - 1, y: Math.min(ann.source!.y, ann.y) - 1,
+    width: Math.max(ann.width, annotationBounds(ann).width) * 1.15 + 4, height: Math.max(ann.height, ann.height * (ann.size ?? 1) / (ann.source!.size || 1)) + 2,
+  });
   // A replaced line is masked with the page's own colour around it until the
   // file is saved (then the original glyphs are really gone). Sampled again
   // each time the page finishes drawing.
@@ -258,7 +268,7 @@ export function PageStage({
     if (!rendered) return;
     const next: Record<string, string> = {};
     for (const ann of edits) {
-      next[ann.id] = sampleBackground(canvasRef.current, px({ x: ann.source!.x - 1, y: ann.source!.y - 1, width: ann.width + 2, height: ann.height + 2 }));
+      next[ann.id] = sampleBackground(canvasRef.current, px(maskOf(ann)));
     }
     setMasks(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -296,23 +306,24 @@ export function PageStage({
               fontSize: (ann.size ?? ann.source.size) * scale, lineHeight: `${ann.height * scale}px`, ...editFont(ann, fonts),
             };
             const typing = tool === "edit" && ann.id === selectedId;
+            // Fresh: the canvas already shows the real result, so the typed text
+            // only needs a caret over it.
             return (
               <div key={ann.id}>
-                <div
-                  className="absolute pointer-events-none"
-                  style={{ ...px({ x: ann.source.x - 1, y: ann.source.y - 1, width: ann.width + 2, height: ann.height + 2 }), background: masks[ann.id] ?? "#ffffff" }}
-                />
+                {!previewFresh && (
+                  <div className="absolute pointer-events-none" style={{ ...px(maskOf(ann)), background: masks[ann.id] ?? "#ffffff" }} />
+                )}
                 {typing ? (
                   <input
                     autoFocus aria-label="Edit text inline" data-omni="pdf-inline-edit"
                     className="absolute bg-transparent outline-dashed outline-1 outline-[#e11d48] p-0 m-0 border-0"
-                    style={{ ...style, width: Math.max(annotationBounds(ann).width * scale + 24, 40) }}
+                    style={{ ...style, width: Math.max(annotationBounds(ann).width * scale + 24, 40), ...(previewFresh ? { color: "transparent", caretColor: "#e11d48" } : {}) }}
                     value={ann.text ?? ""}
                     onPointerDown={(e) => e.stopPropagation()}
                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === "Escape") (e.target as HTMLInputElement).blur(); }}
                     onChange={(e) => onUpdate(ann.id, { text: e.target.value })}
                   />
-                ) : (
+                ) : !previewFresh && (
                   <div className="absolute pointer-events-none whitespace-pre" style={style}>{ann.text}</div>
                 )}
               </div>
@@ -358,11 +369,11 @@ export function PageStage({
           )}
         </svg>
 
-        {tool === "edit" && runs?.filter((run) => run.editable && !editedRuns.has(run.id)).map((run, i) => (
+        {tool === "edit" && lines?.filter((line) => line.editable && !editedLines.has(line.id)).map((line, i) => (
           <div
-            key={`${run.id}-${i}`} data-omni="pdf-run" title={run.text}
+            key={`${line.id}-${i}`} data-omni="pdf-run" title={line.text}
             className="absolute pointer-events-none rounded-sm border border-dashed border-sky-500/60 bg-sky-400/10"
-            style={px(run)}
+            style={px(line)}
           />
         ))}
         {box && <div className="absolute pointer-events-none border border-dashed border-[#e11d48] bg-[#e11d48]/10" style={px(box)} />}

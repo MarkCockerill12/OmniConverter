@@ -9,6 +9,7 @@ import type { EditOptions, PdfAnnotation, PdfEdits } from "@/lib/formats";
 import type { PdfFieldInfo } from "@/lib/conversion/pdf-edit";
 import { CompressionSection } from "./editor-adjustments";
 import { REDACT_PRESETS, textPattern } from "@/lib/conversion/pdf-text";
+import { allowLocalFonts, localFontsSupported } from "@/lib/conversion/pdf-faces";
 import { Choice, EditorSection, FIELD_CLASS, GhostButton, HINT_CLASS, LABEL_CLASS, Slider, Toggle } from "./editor-parts";
 import type { PdfTool } from "./pdf-stage";
 
@@ -16,7 +17,6 @@ const TOOLS: { id: PdfTool; label: string; icon: React.ReactNode }[] = [
   { id: "select", label: "Select", icon: <MousePointer2 className="w-4 h-4" /> },
   { id: "edit", label: "Edit text", icon: <TextCursorInput className="w-4 h-4" /> },
   { id: "text", label: "Add text", icon: <Type className="w-4 h-4" /> },
-  { id: "redact", label: "Redact", icon: <EyeOff className="w-4 h-4" /> },
   { id: "highlight", label: "Highlight", icon: <Highlighter className="w-4 h-4" /> },
   { id: "rect", label: "Cover", icon: <Square className="w-4 h-4" /> },
   { id: "ink", label: "Draw", icon: <PenLine className="w-4 h-4" /> },
@@ -35,7 +35,9 @@ interface PdfEditorRailProps {
   updateSelected: (next: Partial<PdfAnnotation>) => void;
   deleteSelected: () => void;
   /** Characters a replaced line's own font cannot show. */
-  missingGlyphs: string;
+  /** New characters the line's own font lacks, and the face they will come from. */
+  fontNote: { chars: string; font: string; from: string } | null;
+  onFontsAllowed: () => void;
   textReady: boolean;
   textFound: boolean;
   redactionCount: number;
@@ -56,7 +58,7 @@ interface PdfEditorRailProps {
 /** Right-hand rail of the PDF editor: tools, page operations and document settings. */
 export function PdfEditorRail({
   fileName, options, patch, patchPdf, tool, setTool, color, setColor, selected, updateSelected, deleteSelected,
-  missingGlyphs, textReady, textFound, redactionCount, onRedactMatches, onClearRedactions, pageNumber, pageCount, onRotatePage, onMovePage, onDeletePage, onAddFiles, onAddImage, fields, onClose, onSave,
+  fontNote, onFontsAllowed, textReady, textFound, redactionCount, onRedactMatches, onClearRedactions, pageNumber, pageCount, onRotatePage, onMovePage, onDeletePage, onAddFiles, onAddImage, fields, onClose, onSave,
 }: PdfEditorRailProps) {
   const mergeInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
@@ -90,13 +92,12 @@ export function PdfEditorRail({
             onChange={(e) => { const f = e.target.files?.[0]; if (f) onAddImage(f); e.target.value = ""; }}
           />
           <div className="flex items-center gap-3">
-            {tool !== "edit" && tool !== "redact" && (
+            {tool !== "edit" && (
               <input type="color" aria-label="Colour" className="w-10 h-10 shrink-0 rounded-lg bg-transparent cursor-pointer" value={color} onChange={(e) => setColor(e.target.value)} />
             )}
             <p className={HINT_CLASS}>
-              {tool === "rect" ? "Cover only paints over the page; the text under it stays in the file. Use Redact to remove it."
-                : tool === "redact" ? "Drag a box: the text, pictures and drawings under it are deleted from the file when you save."
-                : tool === "edit" ? (!textReady ? "Reading the page's text..." : textFound ? "Click a line of the page's text and type over it." : "No selectable text on this page (a scan has none to edit).")
+              {tool === "rect" ? "Drag a box: the text, pictures and drawings under it are deleted from the file when you save. Pick white to white-out."
+                : tool === "edit" ? (!textReady ? "Reading the page's text..." : textFound ? "Click a line and type. Only the characters you change are rewritten; the rest keeps its exact font, size and spacing." : "No selectable text on this page (a scan has none to edit).")
                 : tool === "text" ? "Click the page to place text, then edit it below."
                 : tool === "select" ? "Click an item to select it; drag to move, Delete to remove."
                 : "Drag on the page."}
@@ -133,10 +134,21 @@ export function PdfEditorRail({
                       <GhostButton active={!!selected.italic} onClick={() => updateSelected({ italic: !selected.italic })}>Italic</GhostButton>
                     </div>
                   )}
-                  {missingGlyphs && (
-                    <p className={HINT_CLASS}>The original font has no {missingGlyphs}; this line will be set in the closest standard font instead.</p>
+                  {fontNote && (
+                    <div className="space-y-2" data-omni="pdf-font-note">
+                      <p className={HINT_CLASS}>
+                        The embedded {fontNote.font} only holds the letters this document uses, so {fontNote.chars} will come from {fontNote.from}
+                        {localFontsSupported() ? ", unless your own copy of the font is allowed below." : "."}
+                      </p>
+                      {localFontsSupported() && (
+                        <GhostButton title="Use the exact fonts installed on this computer" onClick={async () => { if (await allowLocalFonts()) onFontsAllowed(); }}>
+                          Use installed fonts
+                        </GhostButton>
+                      )}
+                    </div>
                   )}
                   <Slider label="Size" min={4} max={96} step={0.5} suffix="pt" value={Math.round((selected.size ?? 12) * 2) / 2} onChange={(size) => updateSelected({ size })} />
+                  <p className={HINT_CLASS}>Size, colour and dragging scale or move the whole line with its own fonts. Sans/Serif/Mono resets it in that family.</p>
                 </>
               )}
               {selected.type === "redact" && (
@@ -167,7 +179,7 @@ export function PdfEditorRail({
               {selected.type === "edit" ? (
                 <GhostButton onClick={deleteSelected}><Undo2 className="w-4 h-4" /> Restore original</GhostButton>
               ) : (
-                <GhostButton onClick={deleteSelected}><Trash2 className="w-4 h-4" /> {selected.type === "redact" ? "Remove redaction" : "Delete item"}</GhostButton>
+                <GhostButton onClick={deleteSelected}><Trash2 className="w-4 h-4" /> {selected.type === "redact" ? "Remove cover" : "Delete item"}</GhostButton>
               )}
             </div>
           )}

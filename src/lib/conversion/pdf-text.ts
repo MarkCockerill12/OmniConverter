@@ -35,9 +35,27 @@ export interface PdfTextGlyph {
   gap: boolean;
 }
 
+/** A whole line across its style runs: the unit Edit text works on. */
+export interface PdfTextLine {
+  id: string;
+  text: string;
+  glyphs: GlyphSpan[];
+  /** Per character of `text`: index into the expanded glyphs, or -1 for a positional gap. */
+  map: number[];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  size: number;
+  color: string;
+  font: string;
+  editable: boolean;
+}
+
 export interface PdfPageText {
   runs: PdfTextRun[];
   glyphs: PdfTextGlyph[];
+  lines: PdfTextLine[];
 }
 
 export interface PdfFontSummary {
@@ -93,7 +111,7 @@ export async function readPdfText(file: Blob, password?: string): Promise<PdfDoc
     };
 
     let interpreted;
-    try { interpreted = interpretPage(lib, fonts, page); } catch { pages.push({ runs, glyphs }); continue; }
+    try { interpreted = interpretPage(lib, fonts, page); } catch { pages.push({ runs, glyphs, lines: [] }); continue; }
     for (const g of allGlyphs(interpreted)) {
       seen.set(g.font.id, g.font);
       const o = space.toDisplay(g.origin[0], g.origin[1]);
@@ -142,7 +160,7 @@ export async function readPdfText(file: Blob, password?: string): Promise<PdfDoc
       prev = { o, d, width: g.width, key };
     }
     close();
-    pages.push({ runs, glyphs });
+    pages.push({ runs, glyphs, lines: buildLines(runs, glyphs) });
   }
 
   const summaries: Record<string, PdfFontSummary> = {};
@@ -158,6 +176,34 @@ export async function readPdfText(file: Blob, password?: string): Promise<PdfDoc
   }
   return { pages, fonts: summaries };
 }
+
+function buildLines(runs: PdfTextRun[], glyphs: PdfTextGlyph[]): PdfTextLine[] {
+  const byLine = new Map<number, PdfTextGlyph[]>();
+  for (const g of glyphs) {
+    const line = runs[g.run].line;
+    if (!byLine.has(line)) byLine.set(line, []);
+    byLine.get(line)!.push(g);
+  }
+  const lines: PdfTextLine[] = [];
+  for (const members of byLine.values()) {
+    let text = "";
+    const map: number[] = [];
+    members.forEach((g, i) => {
+      if (g.gap && text && !text.endsWith(" ") && g.ch !== " ") { text += " "; map.push(-1); }
+      for (const ch of g.ch) { text += ch; map.push(i); }
+    });
+    const own = unique(members.map((g) => runs[g.run]));
+    const box = boundsOf(own.flatMap((r) => [r.x, r.y, r.x + r.width, r.y + r.height]));
+    const lead = own[0];
+    lines.push({
+      id: lead.id, text, glyphs: compressSpans(members), map, ...box,
+      size: lead.size, color: lead.color, font: lead.font, editable: own.every((r) => r.editable),
+    });
+  }
+  return lines;
+}
+
+const unique = <T,>(xs: T[]) => [...new Set(xs)];
 
 export const REDACT_PRESETS: { label: string; name: string; pattern: RegExp }[] = [
   { label: "Emails", name: "emails", pattern: /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi },

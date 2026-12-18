@@ -6,10 +6,12 @@ import { CircleDashed, FileText, Lock, X } from "lucide-react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { EditOptions, PdfAnnotation, PdfEdits, PdfPageRef } from "@/lib/formats";
 import type { PdfFieldInfo } from "@/lib/conversion/pdf-edit";
-import type { PdfDocText, PdfTextRun } from "@/lib/conversion/pdf-text";
+import type { PdfDocText, PdfTextLine } from "@/lib/conversion/pdf-text";
+import { webTwin } from "@/lib/conversion/pdf-faces";
 import { FIELD_CLASS } from "./editor-parts";
 import { PdfEditorRail } from "./pdf-editor-rail";
 import { PageStage, PageThumb, type NewAnnotation, type PdfTool } from "./pdf-stage";
+import { usePdfPagePreview } from "./use-pdf-page-preview";
 
 interface PdfEditorModalProps {
   file: File;
@@ -37,6 +39,10 @@ export function PdfEditorModal({ file, targetFormat = "", initialOptions, onClos
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [tool, setTool] = useState<PdfTool>("select");
   const [color, setColor] = useState("#e11d48");
+  // Cover boxes delete what is under them; black unless the user picks otherwise.
+  const [coverColor, setCoverColor] = useState("#000000");
+  // Bumped when installed fonts are allowed, so the preview is drawn again with them.
+  const [fontEpoch, setFontEpoch] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // The text each source document contains, read from its content streams.
   const [texts, setTexts] = useState<(PdfDocText | null)[]>([]);
@@ -126,21 +132,23 @@ export function PdfEditorModal({ file, targetFormat = "", initialOptions, onClos
     }));
 
   const activeText = active ? texts[active.source] : undefined;
-  const activeRuns = activeText?.pages[active!.index]?.runs;
+  const activeLines = activeText?.pages[active!.index]?.lines;
 
   /** Starts replacing one line of the page's own text. */
-  const editRun = (run: PdfTextRun) => {
+  const editLine = (line: PdfTextLine) => {
     if (!active) return;
     const id = crypto.randomUUID();
-    const source = { x: run.x, y: run.y, size: run.size, text: run.text, color: run.color, font: run.font };
+    const source = { x: line.x, y: line.y, size: line.size, text: line.text, color: line.color, font: line.font, map: line.map };
     patchPdf({
       annotations: [...annotations, {
-        id, page: active.key, type: "edit", x: run.x, y: run.y, width: run.width, height: run.height,
-        glyphs: run.glyphs, text: run.text, size: run.size, color: run.color, font: "match", source,
+        id, page: active.key, type: "edit", x: line.x, y: line.y, width: line.width, height: line.height,
+        glyphs: line.glyphs, text: line.text, size: line.size, color: line.color, font: "match", source,
       }],
     });
     setSelectedId(id);
   };
+
+  const preview = usePdfPagePreview(file, attachments, openPassword, active, annotations, fontEpoch);
 
   /** Marks every match on every page for redaction; returns how many were found. */
   const redactMatches = async (pattern: RegExp) => {
@@ -166,11 +174,15 @@ export function PdfEditorModal({ file, targetFormat = "", initialOptions, onClos
     setSelectedId(null);
   };
 
-  // Characters of a replaced line its own font has no glyph for.
-  const missingGlyphs = (() => {
-    if (selected?.type !== "edit" || (selected.font ?? "match") !== "match" || !selected.source) return "";
-    const covers = activeText?.fonts[selected.source.font]?.covers ?? "";
-    return [...new Set(selected.text ?? "")].filter((ch) => ch !== " " && !covers.includes(ch)).join(" ");
+  // New characters the line's own font has no glyph for, and where they will come from.
+  const fontNote = (() => {
+    if (selected?.type !== "edit" || (selected.font ?? "match") !== "match" || !selected.source) return null;
+    const own = activeText?.fonts[selected.source.font];
+    const covers = Object.values(activeText?.fonts ?? {}).filter((f) => f.name === own?.name).map((f) => f.covers).join("");
+    const missing = [...new Set(selected.text ?? "")].filter((ch) => ch !== " " && !covers.includes(ch) && !selected.source!.text.includes(ch));
+    if (!missing.length || !own) return null;
+    const twin = webTwin({ name: own.name, family: own.family, bold: own.bold, italic: own.italic });
+    return { chars: missing.join(" "), font: own.name.replace(/[-,].*$/, "").replace(/MT$/, ""), from: twin.metric ? `${twin.label}, which has the same widths` : twin.label };
   })();
 
   const addAnnotation = (draft: NewAnnotation) => {
@@ -329,15 +341,17 @@ export function PdfEditorModal({ file, targetFormat = "", initialOptions, onClos
                 maxWidth={pageWidth}
                 annotations={annotations.filter((ann) => ann.page === active.key)}
                 tool={tool}
-                color={color}
+                color={tool === "rect" ? coverColor : color}
                 selectedId={selectedId}
                 onSelect={setSelectedId}
                 onAdd={addAnnotation}
                 onMove={moveAnnotation}
                 onUpdate={(id, next) => mapAnnotations((ann) => (ann.id === id ? { ...ann, ...next } : ann))}
-                runs={activeRuns}
+                lines={activeLines}
                 fonts={activeText?.fonts}
-                onEditRun={editRun}
+                onEditLine={editLine}
+                preview={preview.doc}
+                previewFresh={preview.fresh}
               />
               </div>
             )}
@@ -350,14 +364,15 @@ export function PdfEditorModal({ file, targetFormat = "", initialOptions, onClos
             patchPdf={patchPdf}
             tool={tool}
             setTool={setTool}
-            color={color}
-            setColor={setColor}
+            color={tool === "rect" ? coverColor : color}
+            setColor={tool === "rect" ? setCoverColor : setColor}
             selected={selected}
             updateSelected={(next) => mapAnnotations((ann) => (ann.id === selectedId ? { ...ann, ...next } : ann))}
             deleteSelected={deleteSelected}
-            missingGlyphs={missingGlyphs}
+            fontNote={fontNote}
+            onFontsAllowed={() => setFontEpoch((n) => n + 1)}
             textReady={texts.length > 0}
-            textFound={!!activeRuns?.length}
+            textFound={!!activeLines?.some((l) => l.editable)}
             redactionCount={annotations.filter((ann) => ann.type === "redact").length}
             onRedactMatches={redactMatches}
             onClearRedactions={clearRedactions}

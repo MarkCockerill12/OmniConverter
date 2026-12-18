@@ -64,10 +64,13 @@ export async function pdfToText(file: File): Promise<Blob> {
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
     const content = await page.getTextContent();
+    // pdf.js already emits the spaces and line ends it detects; joining items
+    // with spaces would split words wherever the font changes mid-word.
     const text = content.items
-      .map((item) => ("str" in item ? item.str : ""))
-      .join(" ")
-      .replace(/\s+/g, " ")
+      .map((item) => ("str" in item ? item.str + (item.hasEOL ? "\n" : "") : ""))
+      .join("")
+      .replace(/[^\S\n]+/g, " ")
+      .replace(/ *\n */g, "\n")
       .trim();
     pages.push(`--- Page ${i} ---\n${text}`);
     page.cleanup();

@@ -1,10 +1,11 @@
-import type { PDFDict, PDFDocument, PDFObject, PDFPage, PDFRef } from "@cantoo/pdf-lib";
+import type { PDFDict, PDFDocument, PDFFont, PDFObject, PDFPage, PDFRef } from "@cantoo/pdf-lib";
 import { zlibSync } from "fflate";
 import type { PdfAnnotation } from "@/lib/formats";
 import {
-  apply, boundsOf, fillHex, glyphId, interpretPage, overlap, pageSpace, type Glyph, type Rect, type StreamRun,
+  allGlyphs, apply, boundsOf, glyphId, interpretPage, invert, overlap, pageSpace, type Glyph, type Rect, type StreamRun,
 } from "./pdf-content";
-import { createFontCache, standardFontName, type FontCache } from "./pdf-fonts";
+import { createFontCache, type FontCache } from "./pdf-fonts";
+import { appendContent, planLineEdit, type LinePlan, type ReplaceContext } from "./pdf-replace";
 import { inlineToStream, redactImage } from "./pdf-redact-images";
 import { fmt, isDict, isName, isStr, serialize, type Op, type Operand } from "./pdf-syntax";
 import { expandSpans } from "./pdf-text";
@@ -26,6 +27,11 @@ export interface PageWork {
   rects: Rect[];
   /** Glyphs to remove regardless of position (`seq:index`). */
   glyphs: Set<string>;
+  /**
+   * Content to splice in right after the show operator of a glyph (by id), so
+   * a rewritten line keeps its place in reading order. Only page-level text.
+   */
+  inject?: Map<string, string>;
   /** Colour painted into redacted image pixels. */
   color: [number, number, number];
 }
@@ -104,7 +110,7 @@ function withXObjects(lib: Lib, doc: PDFDocument, resources: PDFDict | undefined
  * Applies one page's redactions and glyph removals. Returns every glyph the
  * page showed (as it was before), so replacement text can be placed.
  */
-export async function rewritePage(lib: Lib, doc: PDFDocument, fonts: FontCache, page: PDFPage, work: PageWork): Promise<Glyph[]> {
+export async function rewritePage(lib: Lib, doc: PDFDocument, fonts: FontCache, page: PDFPage, work: PageWork): Promise<{ glyphs: Glyph[]; injected: Set<string> }> {
   const N = lib.PDFName.of;
   const root = interpretPage(lib, fonts, page);
   const glyphs: Glyph[] = [];
@@ -156,9 +162,16 @@ export async function rewritePage(lib: Lib, doc: PDFDocument, fonts: FontCache, 
 
     for (const show of run.shows) {
       const flags = show.glyphs.map((g) => removed.has(g));
-      if (flags.some(Boolean)) {
-        const op = run.ops[show.op];
-        edits.push({ from: op.start, to: op.end, text: rebuildShow(op, show, flags) });
+      const op = run.ops[show.op];
+      if (flags.some(Boolean)) edits.push({ from: op.start, to: op.end, text: rebuildShow(op, show, flags) });
+      if (run !== root || !work.inject) continue;
+      for (const g of show.glyphs) {
+        const text = work.inject.get(glyphId(g));
+        const inv = text ? invert(g.ctm) : null;
+        if (!text || !inv) continue;
+        // Close the text object, draw in default space, reopen it where it was.
+        edits.push({ from: op.end, to: op.end, text: `ET\nq ${inv.map(fmt).join(" ")} cm\n${text}\nQ\nBT ${show.tlm.map(fmt).join(" ")} Tm` });
+        injected.add(glyphId(g));
       }
     }
     for (const path of run.paths) {
@@ -207,13 +220,14 @@ export async function rewritePage(lib: Lib, doc: PDFDocument, fonts: FontCache, 
     return { bytes, resources: names.size ? withXObjects(lib, doc, run.resources, names, drop) : undefined };
   };
 
+  const injected = new Set<string>();
   const result = rewrite(root);
   if (result) {
     page.node.set(N("Contents"), doc.context.obj([doc.context.register(doc.context.flateStream(result.bytes))]));
     if (result.resources) page.node.set(N("Resources"), result.resources);
   }
   if (work.rects.length) removeAnnotations(lib, doc, page, work.rects);
-  return glyphs;
+  return { glyphs, injected };
 }
 
 /** Deletes annotations (and the form fields behind widgets) that a box touches. */
@@ -245,72 +259,6 @@ function removeAnnotations(lib: Lib, doc: PDFDocument, page: PDFPage, rects: Rec
   }
 }
 
-// ---- Replacement text -------------------------------------------------------
-
-export interface Replacement {
-  text: string;
-  /** Display-space move of the line, in points. */
-  dx: number;
-  dy: number;
-  size: number;
-  sourceSize: number;
-  color: string;
-  font: "match" | "sans" | "serif" | "mono";
-  bold?: boolean;
-  italic?: boolean;
-}
-
-/** Writes new text where `first` (the original line's first glyph) began. */
-export async function drawReplacement(lib: Lib, doc: PDFDocument, page: PDFPage, first: Glyph, edit: Replacement) {
-  if (!edit.text) return;
-  const space = pageSpace(page);
-  const font = first.font;
-  const codes = [...edit.text].map((ch) => font.codeFor(ch));
-  const reuse = edit.font === "match" && !font.type3 && codes.every((c) => c !== undefined && font.canShow(c));
-
-  const at = space.toDisplay(first.origin[0], first.origin[1]);
-  const base = space.toUser(0, 0);
-  const moved = space.toUser(edit.dx, edit.dy);
-  const ux = moved.x - base.x;
-  const uy = moved.y - base.y;
-
-  if (reuse) {
-    const ref = font.ref ?? doc.context.register(font.dict);
-    const name = page.node.newFontDictionary("OmniEdit", ref);
-    const scale = edit.sourceSize ? edit.size / edit.sourceSize : 1;
-    const sameColor = edit.color.toLowerCase() === fillHex(first.fill);
-    const color = sameColor ? `${first.fill.comps.map(fmt).join(" ")} ${first.fill.space}` : (() => {
-      const v = edit.color.replace("#", "");
-      return `${[0, 2, 4].map((i) => fmt(parseInt(v.slice(i, i + 2), 16) / 255)).join(" ")} rg`;
-    })();
-    const bytes = codes.map((c) => (font.twoByte ? [(c! >> 8) & 255, c! & 255] : [c! & 255])).flat();
-    const content = [
-      "q", `1 0 0 1 ${fmt(ux)} ${fmt(uy)} cm`, `${first.ctm.map(fmt).join(" ")} cm`, "BT",
-      `${serialize({ t: "name", v: name.decodeText() })} ${fmt(first.tfs * scale)} Tf`,
-      `${fmt(first.tc)} Tc ${fmt(first.tw)} Tw ${fmt(first.th * 100)} Tz ${fmt(first.ts)} Ts ${first.tr} Tr`,
-      color, `${first.tm.map(fmt).join(" ")} Tm`, `<${hex(bytes)}> Tj`, "ET", "Q",
-    ].join("\n");
-    page.node.normalize();
-    page.node.addContentStream(doc.context.register(doc.context.flateStream(content)));
-    return;
-  }
-
-  const family = edit.font === "match" ? font.family : edit.font;
-  const bold = edit.font === "match" ? font.bold : !!edit.bold;
-  const italic = edit.font === "match" ? font.italic : !!edit.italic;
-  const pdfFont = await doc.embedFont(standardFontName(family, bold, italic));
-  // The standard fonts only cover WinAnsi.
-  const known = new Set(pdfFont.getCharacterSet());
-  const text = Array.from(edit.text, (ch) => (known.has(ch.codePointAt(0)!) ? ch : "?")).join("");
-  const v = edit.color.replace("#", "");
-  const user = space.toUser(at.x + edit.dx, at.y + edit.dy);
-  page.drawText(text, {
-    x: user.x, y: user.y, size: edit.size, font: pdfFont,
-    color: lib.rgb(parseInt(v.slice(0, 2), 16) / 255, parseInt(v.slice(2, 4), 16) / 255, parseInt(v.slice(4, 6), 16) / 255),
-    rotate: lib.degrees(space.rotation),
-  });
-}
-
 // ---- Orchestration ----------------------------------------------------------
 
 /** An edit that leaves its line exactly as it was needs no rewrite. */
@@ -321,42 +269,66 @@ function editChanges(ann: PdfAnnotation) {
     || (ann.font ?? "match") !== "match" || ann.x !== src.x || ann.y !== src.y;
 }
 
+/** Cover boxes (old "rect" ones too) remove what is under them. */
+const isCover = (a: PdfAnnotation) => a.type === "redact" || a.type === "rect";
+
 /** Redactions and text edits: rewrites the affected pages' content. True when anything changed. */
 export async function applyContentEdits(lib: Lib, doc: PDFDocument, keys: string[], annotations: PdfAnnotation[]): Promise<boolean> {
-  const work = annotations.filter((a) => a.type === "redact" || (a.type === "edit" && editChanges(a)));
+  const work = annotations.filter((a) => isCover(a) || (a.type === "edit" && editChanges(a)));
   if (!work.length) return false;
   const fonts = await createFontCache(lib, doc);
   const pages = doc.getPages();
   // A subset font holds only the glyphs the document shows somewhere, so read
-  // every page before deciding whether an edit can keep its original font.
-  if (work.some((a) => a.type === "edit" && (a.font ?? "match") === "match")) {
+  // every page before deciding whether new text can keep its original font.
+  if (work.some((a) => a.type === "edit")) {
     for (const page of pages) {
       try { interpretPage(lib, fonts, page); } catch { /* unreadable page: its glyphs just do not count */ }
     }
   }
+  const embedded = new Map<string, Promise<PDFFont>>();
 
   for (const [index, page] of pages.entries()) {
     const mine = work.filter((a) => a.page === keys[index]);
     if (!mine.length) continue;
     const space = pageSpace(page);
-    const redacts = mine.filter((a) => a.type === "redact");
+    const covers = mine.filter(isCover);
     const edits = mine.filter((a) => a.type === "edit");
-    const shade = (redacts[0]?.color ?? "#000000").replace("#", "");
-    const glyphs = await rewritePage(lib, doc, fonts, page, {
-      rects: redacts.map((a) => space.rectToUser(a)),
-      glyphs: new Set(mine.flatMap((a) => expandSpans(a.glyphs))),
+    const remove = new Set(covers.flatMap((a) => expandSpans(a.glyphs)));
+
+    // Plan edits against the page as it is, before anything is cut out.
+    const ctx: ReplaceContext = { lib, doc, page, names: new Map(), embedded };
+    const plans: LinePlan[] = [];
+    const inject = new Map<string, string>();
+    if (edits.length) {
+      const byId = new Map(allGlyphs(interpretPage(lib, fonts, page)).map((g) => [glyphId(g), g]));
+      for (const edit of edits) {
+        const line = expandSpans(edit.glyphs).map((id) => byId.get(id));
+        if (line.some((g) => !g)) continue; // the page no longer has this text
+        const plan = await planLineEdit(ctx, edit, line as Glyph[]);
+        if (!plan) continue;
+        plans.push(plan);
+        for (const g of plan.remove) remove.add(glyphId(g));
+      }
+    }
+
+    const shade = (covers[0]?.color ?? "#000000").replace("#", "");
+    // Render before the rewrite: drawing registers fonts on the page's resources,
+    // which the rewrite then carries over.
+    const rendered: { plan: LinePlan; text: string }[] = [];
+    for (const plan of plans) {
+      const text = await plan.render();
+      if (!text) continue;
+      rendered.push({ plan, text });
+      inject.set(glyphId(plan.anchor), text);
+    }
+    const { injected } = await rewritePage(lib, doc, fonts, page, {
+      rects: covers.map((a) => space.rectToUser(a)),
+      glyphs: remove,
+      inject,
       color: [0, 2, 4].map((i) => parseInt(shade.slice(i, i + 2), 16) || 0) as [number, number, number],
     });
-    const byId = new Map(glyphs.map((g) => [glyphId(g), g]));
-    for (const edit of edits) {
-      const first = byId.get(expandSpans(edit.glyphs)[0] ?? "");
-      const src = edit.source!;
-      if (!first || !edit.text) continue;
-      await drawReplacement(lib, doc, page, first, {
-        text: edit.text, dx: edit.x - src.x, dy: edit.y - src.y, size: edit.size ?? src.size, sourceSize: src.size,
-        color: edit.color ?? src.color, font: edit.font ?? "match", bold: edit.bold, italic: edit.italic,
-      });
-    }
+    // Text inside a form XObject cannot be spliced in place; it goes on top.
+    for (const { plan, text } of rendered) if (!injected.has(glyphId(plan.anchor))) appendContent(ctx, text);
   }
   return true;
 }
