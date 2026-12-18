@@ -9,5 +9,5 @@
     "react/no-unescaped-entities": "off",
     "nextjs/no-img-element": "off"
   },
-  "ignorePatterns": [".next", "node_modules", "cloudflare-proxy", "pi-scraper"]
+  "ignorePatterns": [".next", "node_modules"]
 }

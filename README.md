@@ -68,8 +68,6 @@ Share GIF, Podcast MP3, Web image, Thumbnail).
     - `downloader/deploy`: hardened systemd units, firewall rule, daily yt-dlp updater, install script.
       The service runs at low priority behind kernel-level network rules so it cannot touch anything
       else on the machine (see `downloader/README.md`).
-3.  **Legacy**: `/cloudflare-proxy` (old Worker extractor) and `/pi-scraper` (old Pi server) are no
-    longer used by the site.
 
 ---
 
