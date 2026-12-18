@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import { PasswordGate } from "@/components/downloader/password-gate";
 import {
   cancelJob, extract, formatBytes, formatDuration, getHealth, jobFileUrl, jobStatus, startJob,
+  AccessDeniedError, clearAccessKey,
   type DownloadOption, type ExtractResult, type JobStatus,
 } from "@/lib/downloader-api";
 
@@ -102,6 +103,16 @@ export default function DownloaderPage() {
     return () => { alive = false; };
   }, [isAuthorized]);
 
+  /** A refused key (changed or revoked) sends the visitor back to the gate. */
+  const fail = (err: unknown, fallback: string) => {
+    if (err instanceof AccessDeniedError) {
+      clearAccessKey();
+      setIsAuthorized(false);
+    } else {
+      setError(err instanceof Error ? err.message : fallback);
+    }
+  };
+
   const stopPolling = useCallback(() => {
     if (pollRef.current?.timer) clearTimeout(pollRef.current.timer);
     pollRef.current = null;
@@ -121,7 +132,7 @@ export default function DownloaderPage() {
       setServer("online");
       if (!res.isPlaylist && res.options.length > 0 && res.options.every((o) => o.kind === "audio")) setIsAudioOnly(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to analyze URL.");
+      fail(err, "Failed to analyze URL.");
     } finally {
       setIsScraping(false);
     }
@@ -149,7 +160,7 @@ export default function DownloaderPage() {
       } catch (err) {
         stopPolling();
         setJob(null);
-        setError(err instanceof Error ? err.message : "Lost contact with the download server.");
+        fail(err, "Lost contact with the download server.");
         return;
       }
       if (pollRef.current?.id === id) pollRef.current.timer = setTimeout(tick, 1000);
@@ -167,7 +178,7 @@ export default function DownloaderPage() {
       setJobName(`${result.title} · ${option.label}`);
       poll(status.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start the download.");
+      fail(err, "Could not start the download.");
     }
   };
 

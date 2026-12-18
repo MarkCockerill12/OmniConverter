@@ -4,11 +4,7 @@ import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Lock, ShieldAlert, Loader2, Eye, EyeOff, CheckCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
-
-// Hash configuration
-const SALT = "REMOVED";
-const PEPPER = "REMOVED";
-const CORRECT_HASH = "REMOVED";
+import { AccessDeniedError, getAccessKey, signIn } from "@/lib/downloader-api";
 
 interface PasswordGateProps {
   onAuthorized: () => void;
@@ -24,22 +20,14 @@ export function PasswordGate({ onAuthorized }: PasswordGateProps) {
 
   useEffect(() => {
     // Check if device is already authorized
-    const isAuth = localStorage.getItem("omni_downloader_authorized") === "true";
-    if (isAuth) {
+    // The old browser-only gate left this flag behind.
+    localStorage.removeItem("omni_downloader_authorized");
+    if (getAccessKey()) {
       onAuthorized();
     } else {
       setIsLoading(false);
     }
   }, [onAuthorized]);
-
-  const hashPassword = async (pwd: string): Promise<string> => {
-    const encoder = new TextEncoder();
-    // Combine salt + password + pepper
-    const data = encoder.encode(SALT + pwd + PEPPER);
-    const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,24 +37,18 @@ export function PasswordGate({ onAuthorized }: PasswordGateProps) {
     setError(null);
 
     try {
-      // Small artificial delay for a premium scanning/verification feel
-      await new Promise((resolve) => setTimeout(resolve, 800));
-
-      const inputHash = await hashPassword(password);
-
-      if (inputHash === CORRECT_HASH) {
-        setSuccess(true);
-        localStorage.setItem("omni_downloader_authorized", "true");
-        // Wait for success animation before letting the user in
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        onAuthorized();
-      } else {
+      await signIn(password.trim());
+      setSuccess(true);
+      // Wait for success animation before letting the user in
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      onAuthorized();
+    } catch (err) {
+      if (err instanceof AccessDeniedError) {
         setError("Invalid decryption key. Please try again.");
         setPassword("");
+      } else {
+        setError(err instanceof Error ? err.message : "An error occurred during verification.");
       }
-    } catch (err) {
-      console.error("Verification error:", err);
-      setError("An error occurred during verification.");
     } finally {
       setIsVerifying(false);
     }

@@ -2,11 +2,13 @@
 //
 // Browser -> this Worker (workers.dev) -> Workers VPC binding -> Cloudflare
 // Tunnel -> 127.0.0.1:8787 on the laptop. The laptop has no open ports and no
-// public hostname; this Worker is the only way in. It adds the shared key the
-// server requires and the visitor's IP for the per-visitor limits.
+// public hostname; this Worker is the only way in. It checks the visitor's access
+// key (secret ACCESS_KEY), then adds the key the server requires (secret
+// OMNI_KEY) and the visitor's IP for the per-visitor limits.
 
 const ROUTES = [
   { method: "GET", re: /^\/health$/, name: "health" },
+  { method: "POST", re: /^\/auth$/, name: "auth" },
   { method: "POST", re: /^\/extract$/, name: "extract" },
   { method: "POST", re: /^\/jobs$/, name: "create" },
   { method: "GET", re: /^\/jobs\/[a-f0-9]{32}$/, name: "status" },
@@ -29,11 +31,25 @@ function corsHeaders(origin) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, X-Access-Key",
     "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
+}
+
+// Digests are compared so the check takes the same time whatever was sent.
+async function hasAccess(request, env) {
+  if (!env.ACCESS_KEY) return false;
+  let sent;
+  try {
+    sent = decodeURIComponent(request.headers.get("X-Access-Key") || "");
+  } catch {
+    return false;
+  }
+  const digest = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  const [a, b] = await Promise.all([digest(sent), digest(env.ACCESS_KEY)]);
+  return crypto.subtle.timingSafeEqual(a, b);
 }
 
 function json(body, status, extra = {}) {
@@ -57,18 +73,28 @@ export default {
     const route = ROUTES.find((r) => r.method === request.method && r.re.test(url.pathname));
     if (!route) return json({ error: "Not found" }, 404, cors);
 
-    // Only our own pages may drive the API from a browser. The file download is
-    // a plain navigation (browsers send no Origin), and the 128-bit job id in
-    // its URL is what authorises it.
+    // Only our own pages may drive the API from a browser. The Origin header is
+    // easy to fake outside one, so the access key below is what keeps others out.
+    // The file download is a plain navigation (no Origin, no custom headers):
+    // the 128-bit job id in its URL, which only a key holder is told, authorises it.
     if (route.name !== "file" && route.name !== "health" && !okOrigin) {
       return json({ error: "Forbidden" }, 403);
     }
 
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    if ((route.name === "extract" || route.name === "create") && env.LIMITER) {
-      const { success } = await env.LIMITER.limit({ key: `${route.name}:${ip}` });
-      if (!success) return json({ error: "Too many requests. Wait a minute and try again." }, 429, cors);
+    const limited = async (name) => env.LIMITER && !(await env.LIMITER.limit({ key: `${name}:${ip}` })).success;
+    const tooMany = () => json({ error: "Too many requests. Wait a minute and try again." }, 429, cors);
+
+    if (route.name !== "file" && route.name !== "health") {
+      // Sign-in attempts are limited before the key is looked at, so guesses stay slow.
+      if (route.name === "auth" && (await limited("auth"))) return tooMany();
+      if (!(await hasAccess(request, env))) {
+        if (route.name !== "auth" && (await limited("denied"))) return tooMany();
+        return json({ error: "Wrong or missing access key." }, 401, cors);
+      }
+      if (route.name === "auth") return json({ ok: true }, 200, cors);
     }
+    if ((route.name === "extract" || route.name === "create") && (await limited(route.name))) return tooMany();
 
     const headers = new Headers({ "X-Omni-Key": env.OMNI_KEY, "X-Client-IP": ip });
     for (const h of ["Content-Type", "Range", "If-Range"]) {

@@ -57,12 +57,29 @@ export interface ServerHealth {
   accepting: boolean;
 }
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
+const KEY_STORAGE = "omni_downloader_key";
+
+export const getAccessKey = () => localStorage.getItem(KEY_STORAGE);
+export const clearAccessKey = () => localStorage.removeItem(KEY_STORAGE);
+
+/** Thrown when the gateway refuses the access key. */
+export class AccessDeniedError extends Error {}
+
+/** Checks a key with the gateway and remembers it on this device if accepted. */
+export async function signIn(key: string): Promise<void> {
+  await call("/auth", { method: "POST" }, key);
+  localStorage.setItem(KEY_STORAGE, key);
+}
+
+async function call<T>(path: string, init?: RequestInit, key = getAccessKey()): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body) headers["Content-Type"] = "application/json";
+  if (key) headers["X-Access-Key"] = encodeURIComponent(key);
   let res: Response;
   try {
     res = await fetch(DOWNLOADER_API + path, {
       ...init,
-      headers: init?.body ? { "Content-Type": "application/json" } : undefined,
+      headers,
       cache: "no-store",
     });
   } catch {
@@ -77,7 +94,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const msg = (data as { error?: string } | null)?.error;
-    throw new Error(msg || `The download server returned ${res.status}.`);
+    const Failure = res.status === 401 ? AccessDeniedError : Error;
+    throw new Failure(msg || `The download server returned ${res.status}.`);
   }
   return data as T;
 }

@@ -8,7 +8,7 @@ browser ──> omni-dl Worker (workers.dev) ──Workers VPC──> Cloudflare
   download; `GET /jobs/{id}` reports progress; `GET /jobs/{id}/file` serves the result;
   `DELETE /jobs/{id}` cancels it. Clients choose from a fixed menu of options and never pass
   yt-dlp flags. Every request needs the `X-Omni-Key` header, which only the Worker has.
-- `gateway/`: the Worker. It allows API calls only from the site's own origins, rate-limits each
+- `gateway/`: the Worker. It requires the access key on every API call, allows browser calls only from the site's own origins, rate-limits each
   visitor, adds the key and the visitor's IP, and streams files through without buffering them.
 - `deploy/`: units and the install script for the laptop (`hyperlaptopserver`, Debian 13).
 
@@ -63,6 +63,12 @@ yt-dlp and deno update themselves daily (`omni-dl-update.timer`). Running downlo
 interrupted.
 
 Remove everything: `sudo bash ~/omni-dl-setup/uninstall.sh`.
+
+## Access key
+The downloader page asks for a key, and the Worker checks it (secret `ACCESS_KEY`; without it
+every call is refused). The finished-file link needs no key, only its unguessable job id.
+To change it, run `cd gateway && wrangler secret put ACCESS_KEY`. Devices are then asked again.
+Use a long random value: nothing else stops a stranger using the laptop.
 
 ## Operating
 
