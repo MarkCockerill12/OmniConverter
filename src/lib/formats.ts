@@ -143,6 +143,12 @@ export interface EditOptions {
   videoBitrate?: number;
   /** Desired output size; converted to a bitrate once the duration is known. */
   targetSizeMB?: number;
+  /** Shrinks the picture until its short side fits; never enlarges. */
+  maxShortSide?: number;
+  /** Spend far longer encoding for a cleaner picture at the same size. */
+  bestQuality?: boolean;
+  /** Set by the planner: the source audio already fits and is kept as it is. */
+  copyAudio?: boolean;
   fps?: number;
   /** Playback rate multiplier (0.25 - 4). */
   speed?: number;
@@ -218,18 +224,18 @@ export const PRESETS: Preset[] = [
   {
     id: "discord",
     label: "Discord 10 MB",
-    hint: "720p, size-capped MP4",
+    hint: "Sharpest MP4 that fits",
     target: "MP4",
     categories: ["Video"],
-    options: { resolution: "1280x720", targetSizeMB: 10, audioBitrate: "128k" },
+    options: { targetSizeMB: 10, audioBitrate: "128k" },
   },
   {
     id: "whatsapp",
     label: "WhatsApp 16 MB",
-    hint: "480p, size-capped MP4",
+    hint: "Sharpest MP4 that fits",
     target: "MP4",
     categories: ["Video"],
-    options: { resolution: "854x480", targetSizeMB: 16, audioBitrate: "128k" },
+    options: { targetSizeMB: 16, audioBitrate: "128k" },
   },
   {
     id: "instagram",
@@ -245,7 +251,7 @@ export const PRESETS: Preset[] = [
     hint: "Balanced streaming MP4",
     target: "MP4",
     categories: ["Video"],
-    options: { resolution: "1280x720", videoBitrate: 2_500_000, audioBitrate: "160k" },
+    options: { maxShortSide: 720, videoBitrate: 2_500_000, audioBitrate: "160k" },
   },
   {
     id: "gif",

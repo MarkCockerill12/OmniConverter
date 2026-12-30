@@ -3,6 +3,7 @@
 import { Archive, FlipHorizontal2, FlipVertical2, Minimize2, RotateCcw, RotateCw, SlidersHorizontal, Waves } from "lucide-react";
 import { getFileCategory, type CompressionLevel, type EditOptions } from "@/lib/formats";
 import { COMPRESSION_LEVELS, describeCompression } from "@/lib/compression";
+import { NO_RATE_CONTROL } from "@/lib/presets";
 import { Choice, EditorSection, GhostButton, HINT_CLASS, Slider, TimeField, Toggle } from "./editor-parts";
 
 type Patch = (next: Partial<EditOptions>) => void;
@@ -16,19 +17,23 @@ interface SectionProps {
 export function CompressionSection({ options, patch, fileName, targetFormat }: SectionProps & { fileName: string; targetFormat: string }) {
   const target = targetFormat || fileName.split(".").pop() || "";
   const category = getFileCategory(`x.${target}`) === "Unrecognized" ? getFileCategory(fileName) : getFileCategory(`x.${target}`);
+  // A size limit or fixed bitrate is already in charge until a level replaces it.
+  const byRate = !options.compression && (options.targetSizeMB || options.videoBitrate);
   return (
     <EditorSection title="Compression" icon={<Minimize2 className="w-4 h-4" />}>
       <div className="space-y-3">
         {/* "Off" on its own row, the four levels as a 2x2 block: fits the narrowest rail. */}
-        <Choice columns={1} value={options.compression ? undefined : "off"} options={[{ id: "off", label: "Off" }]} onChange={() => patch({ compression: undefined })} />
+        <Choice columns={1} value={options.compression || byRate ? undefined : "off"} options={[{ id: "off", label: "Off" }]} onChange={() => patch(NO_RATE_CONTROL)} />
         <Choice<CompressionLevel>
           columns={2}
           value={options.compression}
           options={COMPRESSION_LEVELS}
           // A level owns the quality settings until one is moved by hand again.
-          onChange={(compression) => patch({ compression, quality: undefined, audioBitrate: undefined })}
+          onChange={(compression) => patch({ ...NO_RATE_CONTROL, compression, quality: undefined, audioBitrate: undefined })}
         />
-        <p className={HINT_CLASS} data-omni="compression-hint">{describeCompression(category, target, options.compression)}</p>
+        <p className={HINT_CLASS} data-omni="compression-hint">{!byRate
+          ? describeCompression(category, target, options.compression)
+          : options.targetSizeMB ? `Set by the ${options.targetSizeMB} MB size limit.` : "Set by the preset's bitrate."}</p>
       </div>
     </EditorSection>
   );

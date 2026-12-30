@@ -119,7 +119,14 @@ export default function Home() {
       mediaWorker.removeEventListener('message', handler);
       clearTimeout(timeout);
     };
+    const expire = () => {
+      cleanup();
+      reject(new Error("Conversion timed out"));
+    };
     const handler = (e: MessageEvent) => {
+      // Jobs share one worker, so any message proves it is alive and working.
+      clearTimeout(timeout);
+      timeout = setTimeout(expire, TRANSCODE_TIMEOUT_MS);
       if (e.data.fileId !== id) return;
       if (e.data.type === 'CONVERSION_PROGRESS') {
         payload.onProgress(e.data.progress);
@@ -131,10 +138,7 @@ export default function Home() {
         resolve(e.data.output as Blob);
       }
     };
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error("Conversion timed out"));
-    }, TRANSCODE_TIMEOUT_MS);
+    let timeout = setTimeout(expire, TRANSCODE_TIMEOUT_MS);
 
     mediaWorker.addEventListener('message', handler);
     mediaWorker.postMessage({
@@ -295,7 +299,10 @@ export default function Home() {
           targetFormat={editingFile.targetFormat}
           initialOptions={editingFile.editOptions}
           onSave={(options: EditOptions, target?: string) =>
-            patchFile(editingFile.id, { editOptions: options, ...(target ? { targetFormat: target } : {}) })
+            patchFile(editingFile.id, {
+              editOptions: options, status: 'idle', result: undefined, error: undefined,
+              ...(target ? { targetFormat: target } : {}),
+            })
           }
         />
       )}

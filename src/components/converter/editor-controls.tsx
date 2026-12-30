@@ -3,11 +3,14 @@
 import { useRef } from "react";
 import {
   Crop as CropIcon, Scissors, Monitor, Volume2, Check, Maximize2, Palette, Droplets,
-  Gauge, Sparkles, Subtitles, Ruler,
+  Gauge, Subtitles, Ruler,
 } from "lucide-react";
 import { cn, formatTime } from "@/lib/utils";
-import { PRESETS, parseSubtitles, getFileCategory, type EditOptions, type Preset } from "@/lib/formats";
+import { parseSubtitles, getFileCategory, type EditOptions, type Preset } from "@/lib/formats";
+import { planVideo, type MediaProbe } from "@/lib/video-plan";
+import { findActivePreset } from "@/lib/presets";
 import type { EditorType } from "./media-editors";
+import { EditorFooter, OutputSizeSection, PresetSection } from "./editor-output";
 import { EditorSection, TimeField } from "./editor-parts";
 import { AdjustSection, AudioFxSection, CompressionSection, PackLevelSection } from "./editor-adjustments";
 
@@ -21,24 +24,39 @@ interface EditorControlsProps {
   duration: number;
   isCropping: boolean;
   setIsCropping: (cropping: boolean) => void;
-  onApplyPreset: (preset: Preset) => void;
+  probe: MediaProbe | null;
+  onTogglePreset: (preset: Preset) => void;
   onClose: () => void;
   onSave: () => void;
 }
 
 const LOSSY_TARGETS = ["JPG", "JPEG", "WEBP", "TIFF"];
+const RESOLUTIONS = [
+  ["3840x2160", "2160p (4K)"],
+  ["1920x1080", "1080p (FHD)"],
+  ["1280x720", "720p (HD)"],
+  ["854x480", "480p (SD)"],
+  ["1080x1080", "1080x1080 (Square)"],
+  ["800x600", "800x600 (SVGA)"],
+  ["640x480", "640x480 (VGA)"],
+];
 const SPEEDS = [0.5, 1, 1.5, 2];
 
 /** Right-hand control rail of the media editor: one panel per editor mode. */
 export function EditorControls({
   type, fileName, targetFormat, options, setOptions, currentTime, duration,
-  isCropping, setIsCropping, onApplyPreset, onClose, onSave,
+  isCropping, setIsCropping, probe, onTogglePreset, onClose, onSave,
 }: EditorControlsProps) {
   const subtitleInput = useRef<HTMLInputElement>(null);
   const category = getFileCategory(fileName);
-  const presets = PRESETS.filter((p) => p.categories.includes(category));
+  const activePreset = findActivePreset(options, targetFormat);
+  const plan = probe ? planVideo(probe, options, targetFormat) : null;
   const isVisual = type === "image" || type === "video" || type === "video-to-image";
   const showQuality = isVisual && (!targetFormat || LOSSY_TARGETS.includes(targetFormat.toUpperCase()));
+
+  const automaticSize = options.maxShortSide
+    ? `Up to ${options.maxShortSide}p`
+    : options.targetSizeMB ? "Automatic (best for the size)" : "Original";
 
   // Merged into the latest state, so two changes in the same tick both land.
   const patch = (next: Partial<EditOptions>) => setOptions((prev) => ({ ...prev, ...next }));
@@ -50,24 +68,9 @@ export function EditorControls({
   };
 
   return (
-    <div className="w-full md:w-[400px] md:shrink-0 md:overflow-y-auto border-t md:border-t-0 md:border-l border-white/5 p-6 md:p-8 space-y-10 bg-[#1a1d23]">
-      {presets.length > 0 && (
-        <EditorSection title="Presets" icon={<Sparkles className="w-4 h-4" />}>
-          <div className="grid grid-cols-2 gap-2">
-            {presets.map((preset) => (
-              <button
-                key={preset.id}
-                onClick={() => onApplyPreset(preset)}
-                title={preset.hint}
-                className="px-3 py-3 min-w-0 rounded-xl border border-white/10 bg-black/40 hover:bg-white/10 hover:border-white/20 transition-all text-left group"
-              >
-                <p className="text-[10px] font-black uppercase tracking-wide text-white group-hover:text-[#e11d48] transition-colors truncate">{preset.label}</p>
-                <p className="text-[8px] font-bold text-neutral-500 uppercase tracking-tight mt-1 truncate">{preset.hint}</p>
-              </button>
-            ))}
-          </div>
-        </EditorSection>
-      )}
+    <div className="w-full md:w-[400px] md:shrink-0 md:overflow-y-auto border-t md:border-t-0 md:border-l border-white/5 bg-[#1a1d23]">
+     <div className="p-6 md:p-8 space-y-10">
+      <PresetSection category={category} active={activePreset} onToggle={onTogglePreset} />
 
       {type === 'archive' ? (
         <PackLevelSection options={options} patch={patch} targetFormat={targetFormat} />
@@ -183,15 +186,13 @@ export function EditorControls({
             <select
               className="w-full bg-black/40 border border-white/10 rounded-xl px-4 py-3 text-xs font-bold outline-none focus:border-[#e11d48] transition-colors"
               value={options.resolution || ""}
-              onChange={(e) => patch({ resolution: e.target.value || undefined })}
+              onChange={(e) => patch({ resolution: e.target.value || undefined, maxShortSide: undefined })}
             >
-               <option value="">Original</option>
-               <option value="3840x2160">2160p (4K)</option>
-               <option value="1920x1080">1080p (FHD)</option>
-               <option value="1280x720">720p (HD)</option>
-               <option value="854x480">480p (SD)</option>
-               <option value="800x600">800x600 (SVGA)</option>
-               <option value="640x480">640x480 (VGA)</option>
+               <option value="">{automaticSize}</option>
+               {RESOLUTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+               {options.resolution && !RESOLUTIONS.some(([value]) => value === options.resolution) && (
+                 <option value={options.resolution}>{options.resolution.replace("x-2", " px wide")}</option>
+               )}
             </select>
 
             <div className="space-y-3">
@@ -304,6 +305,7 @@ export function EditorControls({
                   {SPEEDS.map((speed) => (
                     <button
                       key={speed}
+                      aria-pressed={(options.speed ?? 1) === speed}
                       onClick={() => patch({ speed: speed === 1 ? undefined : speed })}
                       className={cn(
                         "py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border transition-all",
@@ -320,28 +322,7 @@ export function EditorControls({
             </div>
           </EditorSection>
 
-          <EditorSection title="Output Size" icon={<Ruler className="w-4 h-4" />}>
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500">Target Size</label>
-                <span className="text-[10px] font-mono font-black text-[#e11d48]">
-                  {options.targetSizeMB ? `${options.targetSizeMB} MB` : "Off"}
-                </span>
-              </div>
-              <input
-                type="range" min="0" max="100" step="1"
-                className="w-full accent-[#e11d48]"
-                value={options.targetSizeMB ?? 0}
-                onChange={(e) => {
-                  const value = parseInt(e.target.value, 10);
-                  patch({ targetSizeMB: value === 0 ? undefined : value });
-                }}
-              />
-              <p className="text-[9px] text-neutral-500 font-medium italic">
-                The bitrate is calculated from the clip duration so the file lands near this size.
-              </p>
-            </div>
-          </EditorSection>
+          <OutputSizeSection options={options} patch={patch} targetFormat={targetFormat} plan={plan} />
 
           <EditorSection title="Subtitles" icon={<Subtitles className="w-4 h-4" />}>
             <div className="space-y-3">
@@ -394,6 +375,7 @@ export function EditorControls({
                     {['128k', '192k', '256k', '320k'].map((br) => (
                        <button
                          key={br}
+                         aria-pressed={options.audioBitrate === br}
                          onClick={() => patch({ audioBitrate: br })}
                          className={cn(
                            "py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border transition-all",
@@ -409,12 +391,8 @@ export function EditorControls({
         </EditorSection>
       )}
 
-       <div className="pt-8 border-t border-white/5 flex gap-3">
-          <button onClick={onClose} className="flex-1 py-4 bg-white/5 hover:bg-white/10 border border-white/10 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-colors">Discard</button>
-          <button onClick={onSave} className="flex-[1.5] py-4 bg-[#e11d48] hover:bg-[#be123c] rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all shadow-xl shadow-[#e11d48]/20 flex items-center justify-center gap-2 group">
-             Save <Check className="w-4 h-4" />
-          </button>
-       </div>
+     </div>
+     <EditorFooter options={options} targetFormat={targetFormat} probe={probe} preset={activePreset} onClose={onClose} onSave={onSave} />
     </div>
   );
 }

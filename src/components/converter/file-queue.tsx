@@ -20,7 +20,7 @@ export interface SelectedFile {
   error?: string;
   editOptions?: EditOptions;
   engine?: Engine;
-  result?: { blob: Blob; fileName: string };
+  result?: { blob: Blob; fileName: string; note?: string };
 }
 
 /** How each engine is labelled in the queue. */
@@ -56,8 +56,8 @@ function statusText(sf: SelectedFile) {
   if (sf.status === 'completed' && sf.result) {
     const change = Math.round((1 - sf.result.blob.size / Math.max(1, sf.file.size)) * 100);
     // Only worth a mention when the user asked for a smaller file and got one.
-    const saved = sf.editOptions?.compression && change > 0 ? ` (-${change}%)` : "";
-    return `${(sf.result.blob.size / 1024).toFixed(0)} KB ready${saved}`;
+    const saved = (sf.editOptions?.compression || sf.editOptions?.targetSizeMB) && change > 0 ? ` (-${change}%)` : "";
+    return `${(sf.result.blob.size / 1024).toFixed(0)} KB ready${saved}${sf.result.note ? ` - ${sf.result.note}` : ""}`;
   }
   return `${(sf.file.size / 1024).toFixed(0)} KB`;
 }

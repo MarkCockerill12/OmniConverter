@@ -4,6 +4,8 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Crop as CropIcon, Scissors, Volume2, Check, Play, Pause, Box, FileArchive } from "lucide-react";
 import { EditorControls } from "./editor-controls";
+import { useMediaProbe } from "./editor-output";
+import { findActivePreset, withoutPreset } from "@/lib/presets";
 import { cn, formatTime } from "@/lib/utils";
 import type { EditOptions, Preset } from "@/lib/formats";
 import { cssFilterFor, quarterTurns } from "@/lib/conversion/native";
@@ -36,6 +38,8 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+
+  const probe = useMediaProbe(file, isOpen && type === 'video');
 
   // Cropper State
   const [crop, setCrop] = useState({ x: 0, y: 0 });
@@ -100,9 +104,13 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
   };
 
   // Presets set both the encoder options and the output format in one click.
-  const applyPreset = (preset: Preset) => {
-    setOptions((prev) => ({ ...prev, ...preset.options }));
-    setTarget(preset.target);
+  // They replace one another, and picking the active one again removes it.
+  const togglePreset = (preset: Preset) => {
+    const active = findActivePreset(options, target);
+    const base = withoutPreset(options, active);
+    const removing = active?.id === preset.id;
+    setOptions(removing ? base : { ...base, ...preset.options });
+    setTarget(removing ? targetFormat || target : preset.target);
   };
 
   return (
@@ -312,7 +320,8 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
                 type={type}
                 fileName={file.name}
                 targetFormat={target}
-                onApplyPreset={applyPreset}
+                probe={probe}
+                onTogglePreset={togglePreset}
                 options={options}
                 setOptions={setOptions}
                 currentTime={currentTime}

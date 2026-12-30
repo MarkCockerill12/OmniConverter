@@ -1,25 +1,18 @@
 /// <reference lib="webworker" />
 
-import { FFmpeg } from '@ffmpeg/ffmpeg';
-import { toBlobURL } from '@ffmpeg/util';
-import type { CompressionLevel } from '@/lib/formats';
-import { pcmShapeFor, videoCrfFor } from '@/lib/compression';
+import type { FFmpeg } from '@ffmpeg/ffmpeg';
+import { canUseThreads } from '@/lib/ffmpeg-threads';
+import { buildArgs, H264_TARGET, usesTwoPasses, videoFilters, withThreads, type TranscodeOptions } from './ffmpeg-args';
+import { acquireCore, releaseCore, type CoreKind } from './ffmpeg-core';
 
 /**
  * Media Worker
- * Owns the FFmpeg.wasm instance. The core is streamed from a CDN (with
- * fallbacks) so the app bundle stays small; everything then runs locally.
+ * Turns conversion requests into FFmpeg.wasm runs, one at a time.
  *
  * This is the fallback engine: the main thread prefers canvas and WebCodecs and
  * only reaches here for filter-graph work (colour keying, GIF palettes, speed
  * changes) or codecs the platform cannot handle.
  */
-
-const CORE_CDNS = [
-  'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd',
-  'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd',
-  'https://cdnjs.cloudflare.com/ajax/libs/ffmpeg-core/0.12.6',
-];
 
 const MIME_TYPES: Record<string, string> = {
   mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
@@ -30,9 +23,18 @@ const MIME_TYPES: Record<string, string> = {
 
 const isLowRam = (((navigator as any).deviceMemory as number) || 8) < 4;
 
-let ffmpeg: FFmpeg | null = null;
-let loadPromise: Promise<FFmpeg> | null = null;
+/** Silence this long means the threads have deadlocked; a working core reports constantly. */
+const STALL_MS = 45_000;
+/** The threaded core holds 1 GB, so it is let go when no job needs it. */
+const IDLE_RELEASE_MS = 60_000;
+
+/** Cleared for the session once the threaded core has crashed or hung. */
+let threadsWork = canUseThreads();
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+let lastSign = 0;
 let activeFileId: string | null = null;
+/** Slice of the progress bar the running pass fills. */
+let progressSpan = { from: 0, to: 100 };
 let logTail: string[] = [];
 /** Jobs are serialised: one FFmpeg instance cannot run two graphs at once. */
 let queue: Promise<unknown> = Promise.resolve();
@@ -45,201 +47,48 @@ function describeFailure(fallback: string) {
   return meaningful ? meaningful.replace(/^\[[^\]]+\]\s*/, '').trim().slice(0, 180) : fallback;
 }
 
-async function ensureLoaded(): Promise<FFmpeg> {
-  if (ffmpeg) return ffmpeg;
-  if (!loadPromise) {
-    loadPromise = (async () => {
-      const instance = new FFmpeg();
-      // Progress and logs are per-instance; register the listeners exactly once.
-      instance.on('progress', ({ progress }: { progress: number }) => {
-        if (activeFileId !== null) {
-          self.postMessage({ type: 'CONVERSION_PROGRESS', fileId: activeFileId, progress: Math.round(progress * 100) });
-        }
-      });
-      instance.on('log', ({ message }: { message: string }) => {
-        logTail.push(message);
-        if (logTail.length > 40) logTail.shift();
-      });
+const coreEvents = {
+  onProgress(progress: number) {
+    lastSign = Date.now();
+    if (activeFileId === null) return;
+    const share = Math.min(1, Math.max(0, progress));
+    self.postMessage({ type: 'CONVERSION_PROGRESS', fileId: activeFileId, progress: Math.round(progressSpan.from + share * (progressSpan.to - progressSpan.from)) });
+  },
+  onLog(message: string) {
+    lastSign = Date.now();
+    logTail.push(message);
+    if (logTail.length > 40) logTail.shift();
+  },
+};
 
-      let lastError: unknown;
-      for (const baseURL of CORE_CDNS) {
-        try {
-          self.postMessage({ type: 'LOG', message: `FFmpeg: loading core from ${baseURL}...` });
-          await instance.load({
-            coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-            wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
-          });
-          ffmpeg = instance;
-          return instance;
-        } catch (e) {
-          lastError = e;
-          console.warn(`Failed to load FFmpeg core from ${baseURL}, trying next...`);
-        }
-      }
-      loadPromise = null;
-      throw new Error(`All FFmpeg CDNs failed to load. ${lastError ?? ''}`);
-    })();
-  }
-  return loadPromise;
+/** FFmpeg itself reported failure, as opposed to the core breaking down. */
+class ConversionError extends Error {}
+
+/** A failed run can still leave a plausible-looking file, so the exit code decides. */
+async function run(instance: FFmpeg, args: string[]) {
+  if ((await instance.exec(args)) !== 0) throw new ConversionError(describeFailure('Conversion failed'));
 }
 
-interface TranscodeOptions {
-  trimStart?: number;
-  trimEnd?: number;
-  crop?: { x: number; y: number; width: number; height: number };
-  resolution?: string;
-  scalePercent?: number;
-  quality?: number;
-  preserveMetadata?: boolean;
-  transparencyColor?: string;
-  transparencySimilarity?: number;
-  transparencyBlend?: number;
-  audioBitrate?: string;
-  videoBitrate?: number;
-  fps?: number;
-  speed?: number;
-  frameTimestamp?: number;
-  compression?: CompressionLevel;
-  rotate?: number;
-  flipH?: boolean;
-  flipV?: boolean;
-  brightness?: number;
-  contrast?: number;
-  saturation?: number;
-  blur?: number;
-  grayscale?: boolean;
-  volume?: number;
-  fadeIn?: number;
-  fadeOut?: number;
-  normalize?: boolean;
-  mono?: boolean;
-  mute?: boolean;
-  /** Length of the output in seconds; places the fade-out. */
-  clipDuration?: number;
-}
-
-const STILL_IMAGE = /^(png|jpg|jpeg|webp|bmp|tiff)$/;
-const AUDIO_ONLY = /^(mp3|wav|flac|ogg|m4a)$/;
-/** MPEG-4 Part 2 has no CRF; its quantiser scale stands in for one. */
-const AVI_QSCALE: Record<CompressionLevel, number> = { lossless: 1, balanced: 5, small: 9, smallest: 14 };
-
-/** Rate control for a video target when a compression level is set. */
-function videoCompressionArgs(target: string, level: CompressionLevel) {
-  if (target === 'avi') return ['-q:v', String(AVI_QSCALE[level])];
-  if (target === 'webm') {
-    return level === 'lossless'
-      ? ['-c:v', 'libvpx-vp9', '-lossless', '1']
-      : ['-crf', String(videoCrfFor(level)), '-b:v', '0'];
+/** Runs an analysis pass, then the real encode guided by its statistics. */
+async function encodeTwoPass(instance: FFmpeg, args: string[], outputName: string, kind: CoreKind) {
+  const log = `${outputName}.stats`;
+  const common = args.slice(0, -1);
+  try {
+    progressSpan = { from: 0, to: 35 };
+    // Pass 1 goes through the real container: the null muxer drops duplicate
+    // frames, and x264 aborts when pass 2 sees more frames than pass 1 did.
+    const analysed = await instance.exec([...common, '-an', '-pass', '1', '-passlogfile', log, '-y', outputName]);
+    progressSpan = { from: 35, to: 100 };
+    if (analysed === 0 && (await instance.exec([...common, '-pass', '2', '-passlogfile', log, '-y', outputName])) === 0) return;
+    // The other core gets a go at both passes before quality is given up.
+    if (kind === 'threaded') throw new ConversionError(describeFailure('Conversion failed'));
+    progressSpan = { from: 0, to: 100 };
+    await run(instance, [...common, '-y', outputName]);
+  } finally {
+    for (const name of [`${log}-0.log`, `${log}-0.log.mbtree`]) {
+      try { await instance.deleteFile(name); } catch { /* never written */ }
+    }
   }
-  return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(videoCrfFor(level))];
-}
-
-/** Video filter chain shared by the single-pass and GIF palette runs. */
-function videoFilters(options: TranscodeOptions, target: string) {
-  const filters: string[] = [];
-  if (options.transparencyColor) {
-    const color = options.transparencyColor.startsWith('#') ? options.transparencyColor : `#${options.transparencyColor}`;
-    filters.push(`colorkey=${color}:${options.transparencySimilarity ?? 0.1}:${options.transparencyBlend ?? 0.1}`);
-  }
-  if (options.crop) {
-    const { width: w, height: h, x, y } = options.crop;
-    filters.push(`crop=${w}:${h}:${x}:${y}`);
-  }
-  const turns = ((Math.round((options.rotate ?? 0) / 90) % 4) + 4) % 4;
-  if (turns === 1) filters.push('transpose=1');
-  if (turns === 2) filters.push('hflip', 'vflip');
-  if (turns === 3) filters.push('transpose=2');
-  if (options.flipH) filters.push('hflip');
-  if (options.flipV) filters.push('vflip');
-  const eq: string[] = [];
-  // eq's brightness is an offset (-1..1) where the editor's is a percentage.
-  if (options.brightness !== undefined && options.brightness !== 100) eq.push(`brightness=${((options.brightness - 100) / 200).toFixed(3)}`);
-  if (options.contrast !== undefined && options.contrast !== 100) eq.push(`contrast=${(options.contrast / 100).toFixed(3)}`);
-  if (options.saturation !== undefined && options.saturation !== 100) eq.push(`saturation=${(options.saturation / 100).toFixed(3)}`);
-  if (eq.length > 0) filters.push(`eq=${eq.join(':')}`);
-  if (options.grayscale) filters.push('hue=s=0');
-  if (options.blur) filters.push(`gblur=sigma=${options.blur}`);
-  if (options.speed && options.speed !== 1) filters.push(`setpts=${(1 / options.speed).toFixed(4)}*PTS`);
-  if (options.fps && target !== 'gif') filters.push(`fps=${options.fps}`);
-  if (options.resolution) {
-    filters.push(`scale=${options.resolution.replace('x', ':')}:flags=lanczos`);
-  } else if (options.scalePercent && options.scalePercent !== 100) {
-    const factor = (options.scalePercent / 100).toFixed(4);
-    filters.push(`scale=trunc(iw*${factor}/2)*2:trunc(ih*${factor}/2)*2:flags=lanczos`);
-  }
-  return filters;
-}
-
-/** atempo only accepts 0.5-2.0, so larger changes are chained. */
-function audioFilters(options: TranscodeOptions) {
-  const filters: string[] = [];
-  if (options.volume !== undefined && options.volume !== 100) filters.push(`volume=${(options.volume / 100).toFixed(3)}`);
-  let speed = options.speed && options.speed !== 1 ? options.speed : 0;
-  while (speed) {
-    const step = Math.max(0.5, Math.min(2, speed));
-    filters.push(`atempo=${step.toFixed(4)}`);
-    speed = Math.abs(speed / step - 1) < 0.001 ? 0 : speed / step;
-  }
-  if (options.fadeIn) filters.push(`afade=t=in:st=0:d=${options.fadeIn}`);
-  if (options.fadeOut && options.clipDuration) {
-    const start = Math.max(0, options.clipDuration - options.fadeOut);
-    filters.push(`afade=t=out:st=${start.toFixed(3)}:d=${options.fadeOut}`);
-  }
-  if (options.normalize) filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
-  return filters;
-}
-
-/** Builds the FFmpeg argument list for one conversion. */
-function buildArgs(inputName: string, outputName: string, targetFormat: string, options: TranscodeOptions = {}) {
-  const args: string[] = [];
-  const target = targetFormat.toLowerCase();
-
-  // Seeking before -i is orders of magnitude faster than seeking on output.
-  const start = options.frameTimestamp ?? options.trimStart;
-  if (start !== undefined && start > 0) args.push('-ss', String(start));
-
-  args.push('-i', inputName);
-
-  // Output timestamps restart at 0 after an input seek, so trim with a
-  // duration rather than an absolute end time.
-  if (options.frameTimestamp === undefined && options.trimEnd !== undefined) {
-    const duration = options.trimEnd - (options.trimStart ?? 0);
-    if (duration > 0) args.push('-t', String(duration));
-  }
-
-  const vf = videoFilters(options, target);
-  if (vf.length > 0) args.push('-vf', vf.join(','));
-  const af = audioFilters(options);
-  const silent = !!options.mute && !AUDIO_ONLY.test(target);
-  if (af.length > 0 && !STILL_IMAGE.test(target) && !silent) args.push('-af', af.join(','));
-  if (silent) args.push('-an');
-  if (options.mono) args.push('-ac', '1');
-
-  if (options.audioBitrate) args.push('-b:a', options.audioBitrate);
-  if (options.videoBitrate && !STILL_IMAGE.test(target)) {
-    args.push('-b:v', String(options.videoBitrate), '-maxrate', String(options.videoBitrate), '-bufsize', String(options.videoBitrate * 2));
-  } else if (options.compression && !STILL_IMAGE.test(target) && !AUDIO_ONLY.test(target)) {
-    args.push(...videoCompressionArgs(target, options.compression));
-  }
-  if (options.compression) {
-    const { sampleRate } = pcmShapeFor(target, options.compression);
-    if (sampleRate) args.push('-ar', String(sampleRate));
-    if (target === 'flac') args.push('-compression_level', '8');
-  }
-  // JPEG/TIFF quality: FFmpeg's scale is inverted (1 best, 31 worst).
-  if (options.quality && /^(jpg|jpeg|tiff)$/.test(target)) {
-    args.push('-q:v', String(Math.max(1, Math.round(31 - (options.quality / 100) * 30))));
-  }
-  if (options.quality && target === 'webp') args.push('-quality', String(options.quality));
-  if (!options.preserveMetadata) args.push('-map_metadata', '-1');
-
-  // Single-frame stills (either an explicit frame grab or a still-image target).
-  if (options.frameTimestamp !== undefined || STILL_IMAGE.test(target)) args.push('-frames:v', '1');
-  // Dropping the video stream keeps audio containers valid (e.g. cover art in MP3).
-  if (AUDIO_ONLY.test(target)) args.push('-vn');
-
-  args.push(outputName);
-  return args;
 }
 
 /**
@@ -268,29 +117,74 @@ async function encodeGif(instance: FFmpeg, inputName: string, outputName: string
   try { await instance.deleteFile(paletteName); } catch { /* already gone */ }
 }
 
-async function transcode(payload: { file: File; targetFormat: string; fileId: string; options?: TranscodeOptions }) {
-  const { file, targetFormat, fileId, options } = payload;
+interface Job { file: File; targetFormat: string; fileId: string; options?: TranscodeOptions }
+
+/** Runs one job on the given core and returns the finished file's bytes. */
+async function encodeOn(kind: CoreKind, { file, targetFormat, fileId, options = {} }: Job) {
   const target = targetFormat.toLowerCase();
   const inputName = `in_${fileId}.${file.name.split('.').pop() || 'bin'}`;
   const outputName = `out_${fileId}.${target}`;
+  const instance = await acquireCore(kind, coreEvents);
+  activeFileId = fileId;
+  logTail = [];
+  progressSpan = { from: 0, to: 100 };
 
   try {
-    const instance = await ensureLoaded();
-    activeFileId = fileId;
-    logTail = [];
-
     await instance.writeFile(inputName, new Uint8Array(await file.arrayBuffer()));
-
     if (target === 'gif') {
       self.postMessage({ type: 'LOG', message: 'FFmpeg: GIF palette pass' });
-      await encodeGif(instance, inputName, outputName, options || {});
+      await encodeGif(instance, inputName, outputName, options);
     } else {
-      const args = buildArgs(inputName, outputName, targetFormat, options);
-      self.postMessage({ type: 'LOG', message: `FFmpeg: ffmpeg ${args.join(' ')}` });
-      await instance.exec(args);
+      const plain = buildArgs(inputName, outputName, targetFormat, options);
+      const args = kind === 'threaded' ? withThreads(plain) : plain;
+      self.postMessage({ type: 'LOG', message: `FFmpeg (${kind}): ffmpeg ${args.join(' ')}` });
+      if (usesTwoPasses(target, options)) await encodeTwoPass(instance, args, outputName, kind);
+      else await run(instance, args);
     }
+    return await instance.readFile(outputName);
+  } finally {
+    activeFileId = null;
+    // Free the virtual FS so long queues cannot exhaust WASM memory.
+    for (const name of [inputName, outputName]) {
+      try { await instance.deleteFile(name); } catch { /* never written, or the core is gone */ }
+    }
+  }
+}
 
-    const data = await instance.readFile(outputName);
+/** Runs a job on the threaded core, or returns null when it has to be done without threads. */
+async function encodeThreaded(job: Job) {
+  clearTimeout(idleTimer);
+  let stalled = false;
+  let watchdog: ReturnType<typeof setInterval> | undefined;
+  try {
+    await acquireCore('threaded', coreEvents);
+    lastSign = Date.now();
+    watchdog = setInterval(() => {
+      if (Date.now() - lastSign < STALL_MS) return;
+      stalled = true;
+      clearInterval(watchdog);
+      void releaseCore('threaded');
+    }, 1000);
+    const data = await encodeOn('threaded', job);
+    idleTimer = setTimeout(() => { void releaseCore('threaded'); }, IDLE_RELEASE_MS);
+    return data;
+  } catch (error) {
+    // FFmpeg refusing a file says nothing about the core; anything else does.
+    if (stalled || !(error instanceof ConversionError)) threadsWork = false;
+    self.postMessage({ type: 'LOG', message: `FFmpeg: retrying without threads (${stalled ? 'stalled' : error})` });
+    await releaseCore('threaded');
+    return null;
+  } finally {
+    clearInterval(watchdog);
+  }
+}
+
+async function transcode(job: Job) {
+  const { file, targetFormat, fileId } = job;
+  const target = targetFormat.toLowerCase();
+  try {
+    const threaded = threadsWork && H264_TARGET.test(target) ? await encodeThreaded(job) : null;
+    const data = threaded ?? (await encodeOn('single', job));
     const blob = new Blob([data as any], { type: MIME_TYPES[target] || 'application/octet-stream' });
 
     self.postMessage({
@@ -303,12 +197,6 @@ async function transcode(payload: { file: File; targetFormat: string; fileId: st
     const raw = error?.message || String(error);
     const message = /FS error|ErrnoError/i.test(raw) ? describeFailure(raw) : raw;
     self.postMessage({ type: 'CONVERSION_ERROR', fileId, error: message });
-  } finally {
-    activeFileId = null;
-    // Free the virtual FS so long queues cannot exhaust WASM memory.
-    for (const name of [inputName, outputName]) {
-      try { await ffmpeg?.deleteFile(name); } catch { /* never written */ }
-    }
   }
 }
 
@@ -318,7 +206,7 @@ self.onmessage = (e: MessageEvent) => {
   if (type === 'INIT') {
     queue = queue.then(async () => {
       try {
-        await ensureLoaded();
+        await acquireCore('single', coreEvents);
         self.postMessage({ type: 'INIT_SUCCESS', isLowRam });
       } catch (error: any) {
         self.postMessage({ type: 'INIT_ERROR', error: error.message || String(error) });

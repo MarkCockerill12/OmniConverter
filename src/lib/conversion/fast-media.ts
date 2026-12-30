@@ -1,5 +1,6 @@
 import type { EditOptions } from "@/lib/formats";
 import { needsLosslessVideo, pcmShapeFor } from "@/lib/compression";
+import { usesBestQuality, type MediaProbe } from "@/lib/video-plan";
 import { cssFilterFor, quarterTurns } from "./native";
 
 /**
@@ -29,6 +30,8 @@ export function fastLaneSupports(sourceExt: string, targetExt: string, options: 
   if ((options.volume ?? 100) !== 100 || options.fadeIn || options.fadeOut || options.normalize) return false;
   // Hardware encoders have no lossless mode.
   if (needsLosslessVideo(targetExt, options) && !AUDIO_ONLY.has(targetExt)) return false;
+  // The slow, higher quality encoder only exists in FFmpeg.
+  if (usesBestQuality(options, targetExt)) return false;
   // Mediabunny rotates before cropping, the other engines crop first.
   if (options.crop && options.rotate) return false;
   return true;
@@ -165,6 +168,8 @@ export async function convertMediaFast(
         video.height = h;
       }
     }
+    // Size-limited files are made for sharing, and H.264 plays everywhere.
+    if (options.targetSizeMB && lower !== "webm") video.codec = "avc";
     if (options.fps) video.frameRate = options.fps;
     const turns = quarterTurns(options);
     if (turns) {
@@ -184,12 +189,12 @@ export async function convertMediaFast(
   }
 
   const audio: Record<string, unknown> = options.mute && !audioOnly ? { discard: true } : {};
-  if (options.audioBitrate) {
+  if (options.audioBitrate && !options.copyAudio) {
     const bits = parseInt(options.audioBitrate, 10) * 1000;
     if (Number.isFinite(bits) && bits > 0) audio.quality = new mb.Quality({ bitrate: bits });
   }
   if (options.mono) audio.numberOfChannels = 1;
-  if (options.compression) {
+  if (options.compression && !options.copyAudio) {
     const { sampleRate } = pcmShapeFor(lower, options.compression);
     if (sampleRate) audio.sampleRate = sampleRate;
     audio.forceTranscode = true;
@@ -234,5 +239,41 @@ export async function resolveScaledResolution(file: File, scalePercent: number):
     return `${width - (width % 2)}x${height - (height % 2)}`;
   } catch {
     return undefined;
+  }
+}
+
+/** A short sample measures slightly off, so near misses count as the standard rate. */
+function snapFps(measured: number) {
+  if (!measured) return 30;
+  const nearest = [24, 25, 30, 50, 60, 120].reduce((a, b) => (Math.abs(b - measured) < Math.abs(a - measured) ? b : a));
+  return Math.abs(nearest - measured) / nearest < 0.03 ? nearest : Math.min(240, measured);
+}
+
+/** Reads what the encoder planner needs to know; null when the file cannot be parsed. */
+export async function probeMedia(file: File): Promise<MediaProbe | null> {
+  try {
+    const mb = await import("mediabunny");
+    const input = new mb.Input({ source: new mb.BlobSource(file), formats: mb.ALL_FORMATS });
+    const video = await input.getPrimaryVideoTrack();
+    if (!video) return null;
+    const audio = await input.getPrimaryAudioTrack();
+    const [duration, videoStats, audioStats] = await Promise.all([
+      input.computeDuration(), video.computePacketStats(200), audio?.computePacketStats(200),
+    ]);
+    const audioBitrate = audioStats?.averageBitrate ?? 0;
+    return {
+      width: video.displayWidth,
+      height: video.displayHeight,
+      fps: snapFps(videoStats.averagePacketRate),
+      duration,
+      size: file.size,
+      // The opening packets rarely represent the whole clip; the file size does.
+      videoBitrate: duration > 0 ? Math.max(0, (file.size * 8) / duration - audioBitrate) : 0,
+      audioBitrate,
+      videoCodec: video.codec,
+      audioCodec: audio?.codec ?? (audio ? "unknown" : null),
+    };
+  } catch {
+    return null;
   }
 }

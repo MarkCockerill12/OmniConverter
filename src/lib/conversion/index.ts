@@ -1,6 +1,7 @@
 import { getExtension, stripExtension } from "@/lib/utils";
 import { getFileCategory, MODEL_TARGETS, type EditOptions } from "@/lib/formats";
 import { modelPlanFor, resolveCompression } from "@/lib/compression";
+import { isVideoTarget, planBlind, planVideo, sizeLimit, tighten } from "@/lib/video-plan";
 import { CANVAS_MIME } from "./native";
 import { fastLaneSupports } from "./fast-media";
 
@@ -32,6 +33,8 @@ export interface ConvertResult {
   blob: Blob;
   fileName: string;
   engine: Engine;
+  /** Shown next to the result when it needs a caveat. */
+  note?: string;
 }
 
 /** Reads a media file's duration without decoding it. */
@@ -52,17 +55,16 @@ export async function readDuration(file: File): Promise<number> {
   }
 }
 
-/** Turns a target file size into a video bitrate, leaving room for the audio track. */
-async function resolveTargetSize(file: File, options: EditOptions): Promise<EditOptions> {
-  if (!options.targetSizeMB) return options;
-  const duration = (options.trimEnd ?? 0) - (options.trimStart ?? 0) || (await readDuration(file));
-  if (!duration) return options;
+/** Extra encodes allowed when a file misses its size limit. */
+const MAX_SIZE_RETRIES = 2;
 
-  const audioBits = parseInt(options.audioBitrate || "128k", 10) * 1000 || 128_000;
-  const totalBits = options.targetSizeMB * 1024 * 1024 * 8 * 0.96; // 4% container overhead
-  const videoBitrate = Math.floor(totalBits / duration - audioBits);
-  if (videoBitrate < 100_000) return { ...options, videoBitrate: 100_000 };
-  return { ...options, videoBitrate };
+/** Picks bitrate, frame size and frame rate for video output from the actual source. */
+async function resolveVideoPlan(file: File, target: string, options: EditOptions): Promise<EditOptions> {
+  if (getFileCategory(file.name) !== "Video" || !isVideoTarget(target)) return options;
+  if (!options.targetSizeMB && !options.videoBitrate && !options.compression) return options;
+  const { probeMedia } = await import("./fast-media");
+  const probe = await probeMedia(file);
+  return probe ? planVideo(probe, options, target)?.options ?? options : planBlind(options);
 }
 
 /** The fade-out is placed from the end, so FFmpeg needs the output length up front. */
@@ -87,7 +89,7 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   const category = getFileCategory(file.name);
   const options = await resolveClipDuration(
     file,
-    resolveCompression(await resolveTargetSize(file, request.options || {}), target)
+    await resolveVideoPlan(file, target, resolveCompression(request.options || {}, target))
   );
   const report = (engine: Engine) => onEngine?.(engine);
   const finish = (blob: Blob, engine: Engine, extension = target): ConvertResult => {
@@ -188,38 +190,55 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   }
 
   // 6. Audio and video: WebCodecs where possible, FFmpeg otherwise.
-  if (category === "Video" || category === "Audio") {
-    if (fastLaneSupports(ext, target, options)) {
+  const encode = async (settings: EditOptions): Promise<{ blob: Blob; engine: Engine }> => {
+    const isMedia = category === "Video" || category === "Audio";
+    if (isMedia && fastLaneSupports(ext, target, settings)) {
       try {
         report("webcodecs");
         const fast = await import("./fast-media");
-        let fastOptions = options;
-        if (options.scalePercent && !options.resolution) {
-          const resolution = await fast.resolveScaledResolution(file, options.scalePercent);
-          if (resolution) fastOptions = { ...options, resolution };
+        let fastOptions = settings;
+        if (settings.scalePercent && !settings.resolution) {
+          const resolution = await fast.resolveScaledResolution(file, settings.scalePercent);
+          if (resolution) fastOptions = { ...settings, resolution };
         }
-        const blob = await fast.convertMediaFast(file, target, fastOptions, (p) => onProgress?.(p));
-        return finish(blob, "webcodecs");
+        return { blob: await fast.convertMediaFast(file, target, fastOptions, (p) => onProgress?.(p)), engine: "webcodecs" };
       } catch (err) {
         console.warn("[Convert] Fast lane unavailable, falling back to FFmpeg:", err);
       }
     }
 
     // The WebAudio writer only trims; anything else needs a real filter graph.
-    const plainAudio = !options.speed && !options.fadeIn && !options.fadeOut && !options.normalize &&
-      !options.mono && !options.compression && (options.volume ?? 100) === 100;
+    const plainAudio = !settings.speed && !settings.fadeIn && !settings.fadeOut && !settings.normalize &&
+      !settings.mono && !settings.compression && (settings.volume ?? 100) === 100;
     if (target === "wav" && category === "Audio" && plainAudio) {
       try {
         report("native");
         const { audioToWav } = await import("./native");
-        return finish(await audioToWav(file, options), "native");
+        return { blob: await audioToWav(file, settings), engine: "native" };
       } catch {
         /* fall through to FFmpeg */
       }
     }
-  }
 
-  // 7. Everything else.
-  report("ffmpeg");
-  return finish(await ffmpeg({ file, target, options, onProgress: (p) => onProgress?.(p) }), "ffmpeg");
+    // 7. Everything else.
+    report("ffmpeg");
+    return { blob: await ffmpeg({ file, target, options: settings, onProgress: (p) => onProgress?.(p) }), engine: "ffmpeg" };
+  };
+
+  let best = await encode(options);
+  if (category !== "Video" || !isVideoTarget(target)) return finish(best.blob, best.engine);
+
+  // Encoders treat a bitrate as a suggestion, so a size limit is checked and enforced.
+  const limit = sizeLimit(file.size, request.options || {});
+  let settings = options;
+  let produced = best.blob.size;
+  for (let attempt = 0; attempt < MAX_SIZE_RETRIES && produced > limit; attempt++) {
+    settings = tighten(settings, produced, limit);
+    const next = await encode(settings);
+    produced = next.blob.size;
+    if (produced < best.blob.size) best = next;
+  }
+  const result = finish(best.blob, best.engine);
+  if (options.targetSizeMB && best.blob.size > limit) result.note = `over ${options.targetSizeMB} MB, try trimming`;
+  return result;
 }

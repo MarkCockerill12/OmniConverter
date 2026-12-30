@@ -26,15 +26,17 @@ export function EditorSection({ title, icon, children }: { title: string, icon: 
   );
 }
 
-export function Slider({ label, value, min, max, step = 1, suffix = "", disabled, onChange }: {
+export function Slider({ label, value, min, max, step = 1, suffix = "", format, disabled, onChange }: {
   label: string; value: number; min: number; max: number; step?: number; suffix?: string; disabled?: boolean;
+  /** Replaces the number shown beside the label. */
+  format?: (value: number) => string;
   onChange: (value: number) => void;
 }) {
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-3">
         <label className={LABEL_CLASS}>{label}</label>
-        <span className="text-[10px] font-mono font-black text-[#e11d48] shrink-0">{value}{suffix}</span>
+        <span className="text-[10px] font-mono font-black text-[#e11d48] shrink-0">{format ? format(value) : `${value}${suffix}`}</span>
       </div>
       <input
         type="range" min={min} max={max} step={step} disabled={disabled} aria-label={label}
@@ -68,6 +70,7 @@ export function Choice<T extends string | number>({ value, options, columns = 4,
         <button
           key={String(option.id)}
           title={option.title}
+          aria-pressed={value === option.id}
           onClick={() => onChange(option.id)}
           className={cn(
             "py-3 px-1 min-w-0 truncate rounded-xl text-[10px] font-black uppercase tracking-wide border transition-all",
@@ -113,6 +116,7 @@ export function GhostButton({ children, onClick, active, title, disabled, stacke
     <button
       onClick={onClick}
       title={title}
+      aria-pressed={active}
       disabled={disabled}
       className={cn(
         "py-3 px-2 min-w-0 border rounded-xl text-[10px] font-black uppercase tracking-wide text-center leading-tight transition-all flex items-center justify-center gap-2 disabled:opacity-30",

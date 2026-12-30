@@ -45,9 +45,9 @@ export function colorBitsFor(target: string, level: CompressionLevel): number {
   return target.toLowerCase() === "png" ? pick(level, [8, 6, 5, 4]) : 8;
 }
 
-/** x264/VP9 constant rate factor. 0 is mathematically lossless. */
-export function videoCrfFor(level: CompressionLevel): number {
-  return pick(level, [0, 26, 30, 35]);
+/** Constant rate factor; 0 is mathematically lossless. x264 and VP9 use different scales. */
+export function videoCrfFor(level: CompressionLevel, codec: "h264" | "vp9" = "h264"): number {
+  return codec === "vp9" ? pick(level, [0, 26, 30, 35]) : pick(level, [0, 21, 24, 28]);
 }
 
 export function audioBitrateFor(level: CompressionLevel): string {
@@ -148,7 +148,11 @@ export function describeCompression(category: Category, target: string, level: C
         ? "Mathematically lossless video. Slow to encode and usually larger than the source."
         : "This container has no lossless mode here.";
     }
-    return `Lower video bitrate (quality factor ${videoCrfFor(level)}), ${audioBitrateFor(level).replace("k", " kbps")} audio.`;
+    return {
+      balanced: "Keeps the resolution and looks very close to the original.",
+      small: "Keeps the resolution. Fine detail softens a little.",
+      smallest: "Keeps the resolution. Softness is visible in busy scenes.",
+    }[level as Exclude<CompressionLevel, "lossless">];
   }
   return "Applied where the output format allows it.";
 }
