@@ -6,8 +6,8 @@ import { useStore } from "@/lib/store";
 export type WorkerKind = "media" | "nintendo";
 
 /**
- * Workers are expensive singletons (the media worker alone streams a ~30 MB
- * FFmpeg core). They are cached per document and shared by every consumer, so
+ * Workers are expensive singletons (the media worker holds the ~30 MB
+ * FFmpeg core once a job has needed it). They are cached per document and shared by every consumer, so
  * mounting the viewer next to the converter no longer spawns duplicates.
  */
 const registry = new Map<WorkerKind, Worker>();

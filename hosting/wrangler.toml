@@ -1,0 +1,9 @@
+name = "omni-files"
+main = "index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Folder made by files.sh, passed with `wrangler deploy --assets <folder>`.
+# Files found there are served directly; anything else reaches index.js.
+[assets]
+binding = "ASSETS"

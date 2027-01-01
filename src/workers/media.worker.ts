@@ -250,14 +250,7 @@ self.onmessage = (e: MessageEvent) => {
   const { type, payload } = e.data;
 
   if (type === 'INIT') {
-    queue = queue.then(async () => {
-      try {
-        await acquireCore('single', coreEvents);
-        self.postMessage({ type: 'INIT_SUCCESS', isLowRam });
-      } catch (error: any) {
-        self.postMessage({ type: 'INIT_ERROR', error: error.message || String(error) });
-      }
-    });
+    self.postMessage({ type: 'INIT_SUCCESS', isLowRam });
     return;
   }
 

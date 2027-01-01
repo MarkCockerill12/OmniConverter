@@ -62,6 +62,8 @@ Share GIF, Podcast MP3, Web image, Thumbnail).
 
 1.  **The Frontend (Vercel)**
     - Next.js 15, fully static. Every conversion runs in the browser; there are no server routes.
+    - Large files (the FFmpeg cores, PDF fonts) come from the project's own Cloudflare Worker, `hosting/`.
+      They are downloaded when first needed and then kept in the browser.
 2.  **The Download Server (home laptop, `/downloader`)**
     - `downloader/server`: Go service that runs `yt-dlp` + `ffmpeg` (joins YouTube's separate
       video and audio streams), with a job queue, progress and per-visitor limits.

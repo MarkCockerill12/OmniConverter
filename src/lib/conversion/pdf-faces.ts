@@ -1,5 +1,6 @@
 import type { Font } from "@cantoo/fontkit";
 import type { FontFamily } from "./pdf-fonts";
+import { hostedFile } from "../file-host";
 
 /**
  * Complete font faces for characters a PDF's own subset font does not hold.
@@ -44,13 +45,13 @@ const WEIGHTS: [RegExp, number][] = [
 ];
 
 const bytesCache = new Map<string, Promise<Uint8Array | null>>();
-const fetchBytes = (url: string) => {
-  if (!bytesCache.has(url)) {
-    bytesCache.set(url, fetch(url, { mode: "cors" })
-      .then((r) => (r.ok ? r.arrayBuffer().then((b) => new Uint8Array(b)) : null))
-      .catch(() => null));
+const fetchBytes = (path: string) => {
+  if (!bytesCache.has(path)) {
+    bytesCache.set(path, hostedFile(path)
+      .then(async (file) => (file ? new Uint8Array(await file.arrayBuffer()) : null))
+      .catch(() => { bytesCache.delete(path); return null; }));
   }
-  return bytesCache.get(url)!;
+  return bytesCache.get(path)!;
 };
 
 async function parse(bytes: Uint8Array, postscriptName?: string): Promise<Font | null> {
@@ -131,15 +132,15 @@ export async function facesFor(req: FaceRequest, text: string): Promise<FullFace
     for (const subset of SUBSETS) {
       if (!need().length) return faces;
       for (const w of [...new Set([weight, req.bold ? 700 : 400, 400])]) {
-        const url = `https://cdn.jsdelivr.net/fontsource/fonts/${id}@latest/${subset}-${w}-${style}.ttf`;
-        const bytes = await fetchBytes(url);
+        const path = `fonts/${id}/${subset}-${w}-${style}.ttf`;
+        const bytes = await fetchBytes(path);
         if (!bytes) continue;
         const font = await parse(bytes);
         if (!font) continue;
         // A subset that adds nothing still costs an embed; skip it.
         if (need().some((cp) => font.hasGlyphForCodePoint(cp))) {
           const label = id !== twin.id ? CLASS_TWIN[req.family][1] : twin.metric ? `${twin.label} (same widths)` : twin.label;
-          faces.push({ key: url, label, bytes, font });
+          faces.push({ key: path, label, bytes, font });
         }
         break;
       }
