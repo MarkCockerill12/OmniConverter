@@ -2,16 +2,18 @@
 
 import { useRef } from "react";
 import {
-  Crop as CropIcon, Scissors, Monitor, Volume2, Check, Maximize2, Palette, Droplets,
-  Gauge, Subtitles, Ruler,
+  Scissors, Gauge, Info, Subtitles,
 } from "lucide-react";
-import { cn, formatTime } from "@/lib/utils";
-import { parseSubtitles, getFileCategory, type EditOptions, type Preset } from "@/lib/formats";
+import { cn, formatTime, getExtension } from "@/lib/utils";
+import { ALPHA_TARGETS, parseSubtitles, getFileCategory, type EditOptions, type Preset } from "@/lib/formats";
 import { planVideo, type MediaProbe } from "@/lib/video-plan";
 import { findActivePreset } from "@/lib/presets";
+import { hasCompression } from "@/lib/compression";
+import { canKeepExif } from "@/lib/conversion/exif";
 import type { EditorType } from "./media-editors";
 import { EditorFooter, OutputSizeSection, PresetSection } from "./editor-output";
-import { EditorSection, TimeField } from "./editor-parts";
+import { EditorSection, HINT_CLASS, TimeField, Toggle } from "./editor-parts";
+import { CropSection, RemoveColorSection, SizeSection, type Size } from "./editor-image-sections";
 import { AdjustSection, AudioFxSection, CompressionSection, PackLevelSection } from "./editor-adjustments";
 
 interface EditorControlsProps {
@@ -24,35 +26,32 @@ interface EditorControlsProps {
   duration: number;
   isCropping: boolean;
   setIsCropping: (cropping: boolean) => void;
+  cropShape: string;
+  setCropShape: (shape: string) => void;
+  isPicking: boolean;
+  setIsPicking: (picking: boolean) => void;
+  /** Size of the picture being edited; 0 until it has loaded. */
+  natural: Size;
+  onSeek: (seconds: number) => void;
   probe: MediaProbe | null;
   onTogglePreset: (preset: Preset) => void;
   onClose: () => void;
   onSave: () => void;
 }
 
-const LOSSY_TARGETS = ["JPG", "JPEG", "WEBP", "TIFF"];
-const RESOLUTIONS = [
-  ["3840x2160", "2160p (4K)"],
-  ["1920x1080", "1080p (FHD)"],
-  ["1280x720", "720p (HD)"],
-  ["854x480", "480p (SD)"],
-  ["1080x1080", "1080x1080 (Square)"],
-  ["800x600", "800x600 (SVGA)"],
-  ["640x480", "640x480 (VGA)"],
-];
 const SPEEDS = [0.5, 1, 1.5, 2];
 
 /** Right-hand control rail of the media editor: one panel per editor mode. */
 export function EditorControls({
   type, fileName, targetFormat, options, setOptions, currentTime, duration,
-  isCropping, setIsCropping, probe, onTogglePreset, onClose, onSave,
+  isCropping, setIsCropping, cropShape, setCropShape, isPicking, setIsPicking, natural, onSeek, probe, onTogglePreset, onClose, onSave,
 }: EditorControlsProps) {
   const subtitleInput = useRef<HTMLInputElement>(null);
   const category = getFileCategory(fileName);
   const activePreset = findActivePreset(options, targetFormat);
   const plan = probe ? planVideo(probe, options, targetFormat) : null;
   const isVisual = type === "image" || type === "video" || type === "video-to-image";
-  const showQuality = isVisual && (!targetFormat || LOSSY_TARGETS.includes(targetFormat.toUpperCase()));
+  const isGif = targetFormat.toUpperCase() === "GIF";
 
   const automaticSize = options.maxShortSide
     ? `Up to ${options.maxShortSide}p`
@@ -70,11 +69,11 @@ export function EditorControls({
   return (
     <div className="w-full md:w-[400px] md:shrink-0 md:overflow-y-auto border-t md:border-t-0 md:border-l border-white/5 bg-[#1a1d23]">
      <div className="p-6 md:p-8 space-y-10">
-      <PresetSection category={category} active={activePreset} onToggle={onTogglePreset} />
+      {type !== "video-to-image" && <PresetSection category={category} active={activePreset} onToggle={onTogglePreset} />}
 
       {type === 'archive' ? (
         <PackLevelSection options={options} patch={patch} targetFormat={targetFormat} />
-      ) : (
+      ) : (!targetFormat || hasCompression(targetFormat)) && (
         <CompressionSection options={options} patch={patch} fileName={fileName} targetFormat={targetFormat} />
       )}
 
@@ -82,186 +81,41 @@ export function EditorControls({
 
       {type === 'image' && (
         <>
-          <EditorSection title="Transparency Engine" icon={<Droplets className="w-4 h-4" />}>
-            <div className="space-y-6">
-               <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                     <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500">Color to Remove</label>
-                     {options.transparencyColor && (
-                        <button
-                           onClick={() => patch({ transparencyColor: undefined })}
-                           className="text-[8px] font-black text-[#e11d48] uppercase hover:underline"
-                        >
-                           Reset
-                        </button>
-                     )}
-                  </div>
-                  <div className="flex items-center gap-3">
-                     <div className="relative">
-                        <input
-                          type="color"
-                          className="w-12 h-12 rounded-xl bg-transparent border-none cursor-pointer outline-none"
-                          value={options.transparencyColor || "#000000"}
-                          onChange={(e) => patch({ transparencyColor: e.target.value })}
-                        />
-                        {!options.transparencyColor && (
-                           <div className="absolute inset-0 bg-[#1f2228] border border-white/10 rounded-xl flex items-center justify-center pointer-events-none">
-                              <Palette className="w-5 h-5 text-neutral-600" />
-                           </div>
-                        )}
-                     </div>
-                     <input
-                       type="text"
-                       placeholder="HEX (e.g. #FFFFFF)"
-                       className="flex-1 min-w-0 bg-black/40 border border-white/10 rounded-xl px-4 py-3 text-xs font-bold outline-none focus:border-[#e11d48] transition-colors uppercase"
-                       value={options.transparencyColor || ""}
-                       onChange={(e) => patch({ transparencyColor: e.target.value })}
-                     />
-                  </div>
-               </div>
-
-               <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                     <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500">Color Similarity</label>
-                     <span className="text-[10px] font-mono font-black text-[#e11d48]">{Math.round((options.transparencySimilarity || 0.1) * 100)}%</span>
-                  </div>
-                  <input
-                     type="range" min="0.01" max="1.0" step="0.01"
-                     className="w-full accent-[#e11d48]"
-                     value={options.transparencySimilarity || 0.1}
-                     onChange={(e) => patch({ transparencySimilarity: parseFloat(e.target.value) })}
-                  />
-                  <p className="text-[9px] text-neutral-500 font-medium italic">Higher values remove more colors similar to the target.</p>
-               </div>
-
-               <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                     <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500">Edge Blend</label>
-                     <span className="text-[10px] font-mono font-black text-[#e11d48]">{Math.round((options.transparencyBlend || 0.1) * 100)}%</span>
-                  </div>
-                  <input
-                     type="range" min="0.0" max="1.0" step="0.01"
-                     className="w-full accent-[#e11d48]"
-                     value={options.transparencyBlend || 0.1}
-                     onChange={(e) => patch({ transparencyBlend: parseFloat(e.target.value) })}
-                  />
-               </div>
-            </div>
-          </EditorSection>
-
-          <EditorSection title="Visual Cropper" icon={<CropIcon className="w-4 h-4" />}>
-             <div className="space-y-4">
-                <button
-                   onClick={() => setIsCropping(!isCropping)}
-                   className={cn(
-                      "w-full py-4 border rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-3",
-                      isCropping
-                         ? "bg-[#e11d48] border-[#e11d48] text-white shadow-xl shadow-[#e11d48]/20"
-                         : "bg-white/5 border-white/10 text-neutral-400 hover:bg-white/10 hover:border-white/20"
-                   )}
-                >
-                   {isCropping ? <><Check className="w-4 h-4" /> Confirm Crop Area</> : <><Maximize2 className="w-4 h-4" /> Enter Crop Mode</>}
-                </button>
-
-                {options.crop && !isCropping && (
-                   <div className="grid grid-cols-2 gap-2">
-                      <div className="p-3 min-w-0 bg-black/40 rounded-xl border border-white/5">
-                         <p className="text-[8px] font-black text-neutral-500 uppercase mb-1">Position</p>
-                         <p className="text-[10px] font-mono font-bold text-white truncate">{Math.round(options.crop.x)}, {Math.round(options.crop.y)}</p>
-                      </div>
-                      <div className="p-3 min-w-0 bg-black/40 rounded-xl border border-white/5">
-                         <p className="text-[8px] font-black text-neutral-500 uppercase mb-1">Dimensions</p>
-                         <p className="text-[10px] font-mono font-bold text-white truncate">{Math.round(options.crop.width)} x {Math.round(options.crop.height)}</p>
-                      </div>
-                   </div>
-                )}
-             </div>
-          </EditorSection>
+          <CropSection
+            options={options} patch={patch} natural={natural} shape={cropShape} setShape={setCropShape}
+            isCropping={isCropping} setIsCropping={(on) => { setIsPicking(false); setIsCropping(on); }}
+          />
+          {(!targetFormat || ALPHA_TARGETS.includes(targetFormat.toUpperCase())) && (
+            <RemoveColorSection
+              options={options} patch={patch} isPicking={isPicking}
+              setIsPicking={(on) => { setIsCropping(false); setIsPicking(on); }}
+            />
+          )}
         </>
       )}
 
       {isVisual && (
-        <EditorSection title="Canvas Resolution" icon={<Monitor className="w-4 h-4" />}>
-          <div className="space-y-5">
-            <select
-              className="w-full bg-black/40 border border-white/10 rounded-xl px-4 py-3 text-xs font-bold outline-none focus:border-[#e11d48] transition-colors"
-              value={options.resolution || ""}
-              onChange={(e) => patch({ resolution: e.target.value || undefined, maxShortSide: undefined })}
-            >
-               <option value="">{automaticSize}</option>
-               {RESOLUTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-               {options.resolution && !RESOLUTIONS.some(([value]) => value === options.resolution) && (
-                 <option value={options.resolution}>{options.resolution.replace("x-2", " px wide")}</option>
-               )}
-            </select>
-
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 flex items-center gap-2">
-                  <Ruler className="w-3 h-3" /> Scale
-                </label>
-                <span className="text-[10px] font-mono font-black text-[#e11d48]">{options.scalePercent ?? 100}%</span>
-              </div>
-              <input
-                type="range" min="10" max="200" step="5"
-                className="w-full accent-[#e11d48] disabled:opacity-30"
-                disabled={!!options.resolution}
-                value={options.scalePercent ?? 100}
-                onChange={(e) => patch({ scalePercent: parseInt(e.target.value, 10) })}
-              />
-              <p className="text-[9px] text-neutral-500 font-medium italic">
-                {options.resolution ? "Clear the resolution preset to scale by percentage." : "Resizes relative to the source dimensions."}
-              </p>
-            </div>
-          </div>
-        </EditorSection>
+        <SizeSection
+          options={options} patch={patch} targetFormat={targetFormat} natural={natural} automaticSize={automaticSize}
+          isPicture={type !== 'video' || isGif}
+        />
       )}
 
-      {showQuality && (
-        <EditorSection title="Encoder Quality" icon={<Gauge className="w-4 h-4" />}>
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500">Quality</label>
-              <span className="text-[10px] font-mono font-black text-[#e11d48]">{options.quality ?? 92}</span>
-            </div>
-            <input
-              type="range" min="20" max="100" step="1"
-              className="w-full accent-[#e11d48]"
-              value={options.quality ?? 92}
-              onChange={(e) => patch({ quality: parseInt(e.target.value, 10) })}
-            />
-            <label className="flex items-center gap-3 cursor-pointer group">
-              <input
-                type="checkbox"
-                className="w-4 h-4 accent-[#e11d48]"
-                checked={!!options.preserveMetadata}
-                onChange={(e) => patch({ preserveMetadata: e.target.checked || undefined })}
-              />
-              <span className="text-[10px] font-black uppercase tracking-widest text-neutral-400 group-hover:text-white transition-colors">
-                Preserve metadata (EXIF)
-              </span>
-            </label>
-            <p className="text-[9px] text-neutral-500 font-medium italic">
-              Stripping metadata removes camera, location and timestamp tags.
-            </p>
+      {type === 'image' && canKeepExif(getExtension(fileName), targetFormat) && (
+        <EditorSection title="Photo details" icon={<Info className="w-4 h-4" />}>
+          <div className="space-y-3">
+            <Toggle label="Keep camera, date and location" checked={!!options.preserveMetadata} onChange={(on) => patch({ preserveMetadata: on || undefined })} />
+            <p className={HINT_CLASS}>{options.preserveMetadata ? "Anyone you send the picture to can read these details." : "These details are removed from the saved picture."}</p>
           </div>
         </EditorSection>
       )}
 
       {(type === 'video' || type === 'video-to-image' || type === 'audio') && (
-        <EditorSection title={type === 'video-to-image' ? "Target Frame" : "Time Logic"} icon={<Scissors className="w-4 h-4" />}>
+        <EditorSection title={type === 'video-to-image' ? "Frame to save" : "Trim"} icon={<Scissors className="w-4 h-4" />}>
            {type === 'video-to-image' ? (
-              <div className="space-y-4">
-                 <div className="p-6 bg-[#e11d48]/10 border border-[#e11d48]/20 rounded-2xl">
-                    <p className="text-[10px] font-bold text-[#e11d48] uppercase tracking-widest mb-1">Selected Moment:</p>
-                    <p className="text-3xl font-black italic font-mono truncate">{formatTime(currentTime, 3)}</p>
-                 </div>
-                 <button
-                   onClick={() => patch({ frameTimestamp: currentTime })}
-                   className="w-full py-4 bg-white/5 border border-white/10 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-white/10 transition-colors flex items-center justify-center gap-2"
-                 >
-                    <Check className="w-4 h-4" /> Lock Frame
-                 </button>
+              <div className="space-y-3">
+                 <TimeField label="Time" value={currentTime} onChange={onSeek} />
+                 <p className={HINT_CLASS}>The frame shown in the preview is the one that gets saved. Move the slider below it to choose another.</p>
               </div>
            ) : (
               <div className="space-y-6">
@@ -322,7 +176,7 @@ export function EditorControls({
             </div>
           </EditorSection>
 
-          <OutputSizeSection options={options} patch={patch} targetFormat={targetFormat} plan={plan} />
+          {!isGif && <OutputSizeSection options={options} patch={patch} targetFormat={targetFormat} plan={plan} />}
 
           <EditorSection title="Subtitles" icon={<Subtitles className="w-4 h-4" />}>
             <div className="space-y-3">
@@ -362,33 +216,8 @@ export function EditorControls({
         </>
       )}
 
-      {(type === 'audio' || type === 'video') && (
+      {(type === 'audio' || (type === 'video' && !isGif)) && (
         <AudioFxSection options={options} patch={patch} isVideo={type === 'video'} />
-      )}
-
-      {type === 'audio' && (
-        <EditorSection title="Acoustic Fidelity" icon={<Volume2 className="w-4 h-4" />}>
-           <div className="space-y-4">
-              <div className="space-y-1.5">
-                 <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500">Bitrate (Audio Quality)</label>
-                 <div className="grid grid-cols-2 gap-2">
-                    {['128k', '192k', '256k', '320k'].map((br) => (
-                       <button
-                         key={br}
-                         aria-pressed={options.audioBitrate === br}
-                         onClick={() => patch({ audioBitrate: br })}
-                         className={cn(
-                           "py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border transition-all",
-                           options.audioBitrate === br ? "bg-[#e11d48] border-[#e11d48] text-white shadow-lg shadow-[#e11d48]/20" : "bg-black/40 border-white/10 text-neutral-500 hover:border-white/20"
-                         )}
-                       >
-                          {br}
-                       </button>
-                    ))}
-                 </div>
-              </div>
-           </div>
-        </EditorSection>
       )}
 
      </div>

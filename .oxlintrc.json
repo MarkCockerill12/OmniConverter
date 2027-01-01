@@ -5,9 +5,10 @@
   "categories": { "correctness": "error", "suspicious": "warn" },
   "rules": {
     "react/react-in-jsx-scope": "off",
+    "no-underscore-dangle": "off",
     "typescript/no-explicit-any": "off",
     "react/no-unescaped-entities": "off",
     "nextjs/no-img-element": "off"
   },
-  "ignorePatterns": [".next", "node_modules"]
+  "ignorePatterns": [".next", "node_modules", "src/workers/x264/x264.mjs"]
 }

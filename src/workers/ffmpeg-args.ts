@@ -1,6 +1,7 @@
-import type { CompressionLevel } from '@/lib/formats';
+import type { CompressionLevel, SizeTrial } from '@/lib/formats';
 import { pcmShapeFor, videoCrfFor } from '@/lib/compression';
 import { FFMPEG_THREADS } from '@/lib/ffmpeg-threads';
+import { colorFilters, colorTags, fromRgb, toRgb, type SourceColor } from './ffmpeg-color';
 
 /** Translates editor options into FFmpeg command lines. */
 
@@ -20,6 +21,10 @@ export interface TranscodeOptions {
   targetSizeMB?: number;
   maxShortSide?: number;
   bestQuality?: boolean;
+  copyAudio?: boolean;
+  sizeTarget?: number;
+  fixedBytes?: number;
+  sizeTrial?: SizeTrial;
   fps?: number;
   speed?: number;
   frameTimestamp?: number;
@@ -67,7 +72,7 @@ function videoCompressionArgs(target: string, level: CompressionLevel, options: 
 }
 
 /** Video filter chain shared by the single-pass and GIF palette runs. */
-export function videoFilters(options: TranscodeOptions, target: string) {
+export function videoFilters(options: TranscodeOptions, target: string, source?: SourceColor) {
   const filters: string[] = [];
   if (options.transparencyColor) {
     const color = options.transparencyColor.startsWith('#') ? options.transparencyColor : `#${options.transparencyColor}`;
@@ -83,19 +88,22 @@ export function videoFilters(options: TranscodeOptions, target: string) {
   if (turns === 3) filters.push('transpose=2');
   if (options.flipH) filters.push('hflip');
   if (options.flipV) filters.push('vflip');
-  const eq: string[] = [];
-  // eq's brightness is an offset (-1..1) where the editor's is a percentage.
-  if (options.brightness !== undefined && options.brightness !== 100) eq.push(`brightness=${((options.brightness - 100) / 200).toFixed(3)}`);
-  if (options.contrast !== undefined && options.contrast !== 100) eq.push(`contrast=${(options.contrast / 100).toFixed(3)}`);
-  if (options.saturation !== undefined && options.saturation !== 100) eq.push(`saturation=${(options.saturation / 100).toFixed(3)}`);
-  if (eq.length > 0) filters.push(`eq=${eq.join(':')}`);
-  if (options.grayscale) filters.push('hue=s=0');
+  const isPicture = target === 'gif' || STILL_IMAGE.test(target);
+  const color = colorFilters(options);
+  if (color.length > 0) {
+    // A colour key has already made the picture RGB, and its transparency has to survive.
+    if (!options.transparencyColor) filters.push(...toRgb(source));
+    filters.push(...color);
+    if (!isPicture && !options.transparencyColor) filters.push(...fromRgb(options, source));
+  }
   if (options.blur) filters.push(`gblur=sigma=${options.blur}`);
   if (options.speed && options.speed !== 1) filters.push(`setpts=${(1 / options.speed).toFixed(4)}*PTS`);
   if (options.fps && target !== 'gif') filters.push(`fps=${options.fps}`);
   if (options.resolution) {
     const [w, h] = options.resolution.split('x').map(Number);
-    if (w > 0 && h > 0 && target !== 'gif' && !STILL_IMAGE.test(target)) {
+    if (w > 0 && h > 0 && isPicture) {
+      filters.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos`);
+    } else if (w > 0 && h > 0) {
       // Fit inside the frame with bars rather than stretching the picture.
       filters.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos`, `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`, 'setsar=1');
     } else {
@@ -135,7 +143,7 @@ export function usesTwoPasses(target: string, options: TranscodeOptions) {
 }
 
 /** Builds the FFmpeg argument list for one conversion. */
-export function buildArgs(inputName: string, outputName: string, targetFormat: string, options: TranscodeOptions = {}) {
+export function buildArgs(inputName: string, outputName: string, targetFormat: string, options: TranscodeOptions = {}, source?: SourceColor) {
   const args: string[] = [];
   const target = targetFormat.toLowerCase();
 
@@ -152,32 +160,42 @@ export function buildArgs(inputName: string, outputName: string, targetFormat: s
     if (duration > 0) args.push('-t', String(duration));
   }
 
-  const vf = videoFilters(options, target);
+  const vf = videoFilters(options, target, source);
   if (vf.length > 0) args.push('-vf', vf.join(','));
+  if (vf.some((filter) => filter.includes('out_color_matrix'))) args.push(...colorTags(options, source));
   const af = audioFilters(options);
   const silent = !!options.mute && !AUDIO_ONLY.test(target);
   if (af.length > 0 && !STILL_IMAGE.test(target) && !silent) args.push('-af', af.join(','));
   if (silent) args.push('-an');
   if (options.mono) args.push('-ac', '1');
 
-  if (options.audioBitrate) args.push('-b:a', options.audioBitrate);
+  // Cutting a copied track can only happen between packets, so trims re-encode it.
+  if (options.copyAudio && !options.trimStart && af.length === 0 && !silent) args.push('-c:a', 'copy');
+  else if (options.audioBitrate) args.push('-b:a', options.audioBitrate);
   if (options.compression && !STILL_IMAGE.test(target) && !AUDIO_ONLY.test(target)) {
     args.push(...videoCompressionArgs(target, options.compression, options));
   } else if (usesTwoPasses(target, options)) {
     // Knowing the whole clip up front, bits can move to the scenes that need them.
     const rate = options.videoBitrate as number;
-    args.push('-c:v', 'libx264', '-preset', options.bestQuality ? 'medium' : 'veryfast', '-pix_fmt', 'yuv420p',
+    // Screen and game recordings have uneven frame times. Left alone, this core
+    // snaps them to a fixed rate, which repeats frames and makes motion stutter.
+    args.push('-vsync', 'passthrough', '-enc_time_base', '-1');
+    args.push('-c:v', 'libx264', '-preset', options.bestQuality === false ? 'veryfast' : options.targetSizeMB ? 'slow' : 'medium', '-pix_fmt', 'yuv420p',
       '-b:v', String(rate), '-maxrate', String(rate * 2), '-bufsize', String(rate * 4));
   } else if (options.videoBitrate && !STILL_IMAGE.test(target)) {
     args.push('-b:v', String(options.videoBitrate), '-maxrate', String(options.videoBitrate), '-bufsize', String(options.videoBitrate * 2));
+  }
+  // Players guess an untagged small picture is BT.601, which would shift an HD source's colours.
+  if (source?.matrix === 'bt709' && H264_TARGET.test(target) && !args.includes('-colorspace')) {
+    args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709');
   }
   if (options.compression) {
     const { sampleRate } = pcmShapeFor(target, options.compression);
     if (sampleRate) args.push('-ar', String(sampleRate));
     if (target === 'flac') args.push('-compression_level', '8');
   }
-  // JPEG/TIFF quality: FFmpeg's scale is inverted (1 best, 31 worst).
-  if (options.quality && /^(jpg|jpeg|tiff)$/.test(target)) {
+  // JPEG quality: FFmpeg's scale is inverted (1 best, 31 worst).
+  if (options.quality && /^(jpg|jpeg)$/.test(target)) {
     args.push('-q:v', String(Math.max(1, Math.round(31 - (options.quality / 100) * 30))));
   }
   if (options.quality && target === 'webp') args.push('-quality', String(options.quality));

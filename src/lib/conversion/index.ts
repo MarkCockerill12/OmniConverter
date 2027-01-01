@@ -1,19 +1,21 @@
 import { getExtension, stripExtension } from "@/lib/utils";
-import { getFileCategory, MODEL_TARGETS, type EditOptions } from "@/lib/formats";
+import { ALPHA_TARGETS, getFileCategory, IMAGE_TARGETS, MODEL_TARGETS, type EditOptions } from "@/lib/formats";
 import { modelPlanFor, resolveCompression } from "@/lib/compression";
-import { isVideoTarget, planBlind, planVideo, sizeLimit, tighten } from "@/lib/video-plan";
+import { isVideoTarget, planBlind, planVideo, retarget, sizeLimit, usesBestQuality } from "@/lib/video-plan";
 import { CANVAS_MIME } from "./native";
 import { fastLaneSupports } from "./fast-media";
+import { x264Supports } from "./x264-encode";
 
 /**
  * Conversion router.
  *
  * Every job is dispatched to the cheapest engine that can produce the result:
  * canvas/WebAudio first, then the WebCodecs fast lane, then the headless
- * Three.js pipeline, and finally FFmpeg.wasm as the universal fallback.
+ * Three.js pipeline, and finally FFmpeg.wasm as the universal fallback. Video
+ * with a size limit goes to x264 on every core instead, for its quality.
  */
 
-export type Engine = "native" | "webcodecs" | "ffmpeg" | "three" | "document" | "archive";
+export type Engine = "native" | "webcodecs" | "x264" | "ffmpeg" | "three" | "document" | "archive";
 
 export interface FfmpegBridge {
   (payload: { file: File; target: string; options: EditOptions; onProgress: (percent: number) => void }): Promise<Blob>;
@@ -87,10 +89,16 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   const target = request.target.toLowerCase();
   const ext = getExtension(file.name);
   const category = getFileCategory(file.name);
-  const options = await resolveClipDuration(
-    file,
-    await resolveVideoPlan(file, target, resolveCompression(request.options || {}, target))
-  );
+  const options = {
+    ...(await resolveClipDuration(
+      file,
+      await resolveVideoPlan(file, target, resolveCompression(request.options || {}, target))
+    )),
+  };
+  // Settings left over from another format: a moving picture has no single
+  // frame, and a format without transparency has nothing to clear.
+  if (target === "gif" || getFileCategory(`x.${target}`) !== "Image") options.frameTimestamp = undefined;
+  if (!ALPHA_TARGETS.includes(target.toUpperCase())) options.transparencyColor = undefined;
   const report = (engine: Engine) => onEngine?.(engine);
   const finish = (blob: Blob, engine: Engine, extension = target): ConvertResult => {
     onProgress?.(100);
@@ -106,7 +114,20 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
     return finish(await convert3DModelHeadless(file, target, nintendoWorker, exportOptions), "three");
   }
 
-  // 2. Archive repacking.
+  // 2. Pictures inside a ZIP, each sent back through this router.
+  if (ext === "zip" && IMAGE_TARGETS.includes(target.toUpperCase())) {
+    report("archive");
+    const { convertZipImages } = await import("./archives");
+    const { blob, note } = await convertZipImages(
+      file,
+      target,
+      async (image) => (await convertFile({ file: image, target, ffmpeg })).blob,
+      { packLevel: options.archiveLevel, onProgress }
+    );
+    return { ...finish(blob, "archive", "zip"), note };
+  }
+
+  // 2b. Archive repacking.
   if (category === "Archive") {
     report("archive");
     onProgress?.(30);
@@ -167,11 +188,15 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
       report("native");
       return finish(await native.convertToIco(file, options), "native");
     }
-    // Canvas cannot key out colours, write GIF/TIFF/BMP, or preserve EXIF.
-    const canUseCanvas = !!CANVAS_MIME[target] && !options.transparencyColor && !options.preserveMetadata;
-    if (canUseCanvas) {
+    // Canvas cannot write GIF, TIFF or BMP.
+    if (CANVAS_MIME[target]) {
       report("native");
-      return finish(await native.convertImageNative(file, target, options), "native");
+      try {
+        return finish(await native.convertImageNative(file, target, options), "native");
+      } catch (err) {
+        // Browsers cannot open every format FFmpeg can (TIFF); FFmpeg has no SVG reader.
+        if (ext === "svg") throw err;
+      }
     }
     report("ffmpeg");
     return finish(await ffmpeg({ file, target, options, onProgress: (p) => onProgress?.(p) }), "ffmpeg");
@@ -192,6 +217,16 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   // 6. Audio and video: WebCodecs where possible, FFmpeg otherwise.
   const encode = async (settings: EditOptions): Promise<{ blob: Blob; engine: Engine }> => {
     const isMedia = category === "Video" || category === "Audio";
+    if (category === "Video" && usesBestQuality(settings, target) && x264Supports(ext, target, settings)) {
+      try {
+        report("x264");
+        const { encodeX264 } = await import("./x264-encode");
+        const audio = (sound: EditOptions) => ffmpeg({ file, target: "m4a", options: sound, onProgress: () => undefined });
+        return { blob: await encodeX264({ file, target, options: settings, audio, onProgress }), engine: "x264" };
+      } catch (err) {
+        console.warn("[Convert] x264 unavailable, falling back to FFmpeg:", err);
+      }
+    }
     if (isMedia && fastLaneSupports(ext, target, settings)) {
       try {
         report("webcodecs");
@@ -222,7 +257,15 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
 
     // 7. Everything else.
     report("ffmpeg");
-    return { blob: await ffmpeg({ file, target, options: settings, onProgress: (p) => onProgress?.(p) }), engine: "ffmpeg" };
+    try {
+      return { blob: await ffmpeg({ file, target, options: settings, onProgress: (p) => onProgress?.(p) }), engine: "ffmpeg" };
+    } catch (err) {
+      // A file too big for FFmpeg's memory can still go through the browser's own encoder.
+      const fallback = { ...settings, bestQuality: false };
+      if (!usesBestQuality(settings, target) || !fastLaneSupports(ext, target, fallback)) throw err;
+      console.warn("[Convert] FFmpeg failed, using the browser's encoder:", err);
+      return encode(fallback);
+    }
   };
 
   let best = await encode(options);
@@ -232,11 +275,17 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   const limit = sizeLimit(file.size, request.options || {});
   let settings = options;
   let produced = best.blob.size;
-  for (let attempt = 0; attempt < MAX_SIZE_RETRIES && produced > limit; attempt++) {
-    settings = tighten(settings, produced, limit);
+  // The software encoders already fill the limit by themselves.
+  const filled = (engine: Engine, size: number) => engine === "x264" || engine === "ffmpeg" || !options.sizeTarget || size >= options.sizeTarget * 0.95;
+  for (let attempt = 0; attempt < MAX_SIZE_RETRIES && (produced > limit || !filled(best.engine, produced)); attempt++) {
+    const aim = Math.min(limit * 0.95, options.sizeTarget ? options.sizeTarget * 0.98 : Infinity);
+    const before = produced;
+    settings = retarget(settings, produced, aim);
     const next = await encode(settings);
     produced = next.blob.size;
-    if (produced < best.blob.size) best = next;
+    if (produced <= limit ? best.blob.size > limit || produced > best.blob.size : produced < best.blob.size) best = next;
+    // The encoder has nothing left to spend more bits on.
+    if (before <= limit && produced >= before && produced < before * 1.02) break;
   }
   const result = finish(best.blob, best.engine);
   if (options.targetSizeMB && best.blob.size > limit) result.note = `over ${options.targetSizeMB} MB, try trimming`;

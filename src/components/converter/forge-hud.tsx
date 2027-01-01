@@ -69,17 +69,15 @@ interface StatsBarProps {
   fileCount: number;
   nodeCount: number;
   stats: SceneStats | null;
-  environment: string;
 }
 
 /** Bottom read-out: workspace summary plus live geometry counts. */
-export function StatsBar({ fileCount, nodeCount, stats, environment }: StatsBarProps) {
+export function StatsBar({ fileCount, nodeCount, stats }: StatsBarProps) {
   const readouts: { label: string; value: string; accent?: boolean }[] = [
     { label: "Nodes", value: String(nodeCount), accent: true },
     { label: "Tris", value: stats ? stats.triangles.toLocaleString() : "0" },
     { label: "Verts", value: stats ? stats.vertices.toLocaleString() : "0" },
     { label: "Tex", value: stats ? String(stats.textures) : "0" },
-    { label: "Environment", value: environment },
   ];
 
   return (
@@ -87,9 +85,9 @@ export function StatsBar({ fileCount, nodeCount, stats, environment }: StatsBarP
       <div className="flex items-center gap-5 min-w-0">
         <div className="w-3 h-3 rounded-full bg-emerald-500 animate-pulse shadow-[0_0_15px_rgba(16,185,129,0.5)] shrink-0" />
         <div className="flex flex-col min-w-0">
-          <p className="text-xs font-black text-white uppercase tracking-wider">Active Workspace</p>
+          <p className="text-xs font-black text-white uppercase tracking-wider">In the viewer</p>
           <p className="text-[10px] font-bold text-neutral-400 italic truncate max-w-[300px]">
-            {fileCount > 0 ? `${fileCount} Files Active` : "Waiting..."}
+            {fileCount > 0 ? `${fileCount} ${fileCount === 1 ? "file" : "files"}` : "No files yet"}
           </p>
         </div>
       </div>
@@ -101,7 +99,7 @@ export function StatsBar({ fileCount, nodeCount, stats, environment }: StatsBarP
               <p className="text-[10px] font-black uppercase text-neutral-500 tracking-widest">{readout.label}</p>
               <p className={cn(
                 "text-xs font-black uppercase",
-                readout.accent ? "text-[#e11d48] text-sm" : readout.label === "Environment" ? "text-emerald-500" : "text-white"
+                readout.accent ? "text-[#e11d48] text-sm" : "text-white"
               )}>
                 {readout.value}
               </p>

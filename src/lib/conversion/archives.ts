@@ -1,5 +1,6 @@
 import { unzipSync, zipSync, gzipSync, gunzipSync } from "fflate";
-import { getExtension } from "@/lib/utils";
+import { canConvertTo, getFileCategory } from "@/lib/formats";
+import { getExtension, stripExtension } from "@/lib/utils";
 
 /**
  * Archive repacking. fflate covers ZIP and gzip; TAR is a 512-byte-header
@@ -95,11 +96,29 @@ export async function readArchive(file: File): Promise<ArchiveEntries> {
     return { [file.name.replace(/\.(t?gz)$/i, "") || "file"]: data };
   }
   if (ext === "tar") return untar(data);
-  return unzipSync(data);
+  return Object.fromEntries(Object.entries(unzipSync(data)).map(([path, bytes]) => [repairName(path), bytes]));
+}
+
+/**
+ * macOS writes UTF-8 names without setting the flag that says so, and fflate
+ * then reads them as Latin-1. Names that are valid UTF-8 underneath are restored.
+ */
+function repairName(path: string) {
+  const codes = Array.from(path, (char) => char.charCodeAt(0));
+  if (!codes.some((code) => code > 0x7f) || codes.some((code) => code > 0xff)) return path;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(codes));
+  } catch {
+    return path;
+  }
 }
 
 function looksLikeTar(data: Uint8Array) {
   return data.length > 262 && DECODER.decode(data.subarray(257, 262)) === "ustar";
+}
+
+function packLevelFor(level = 6) {
+  return Math.max(0, Math.min(9, Math.round(level))) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 }
 
 /** Repacks an archive into another container format. */
@@ -110,7 +129,7 @@ export async function convertArchive(
 ): Promise<{ blob: Blob; extension: string }> {
   const entries = await readArchive(file);
   if (Object.keys(entries).length === 0) throw new Error("The archive is empty or unreadable.");
-  const level = Math.max(0, Math.min(9, Math.round(packLevel ?? 6))) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+  const level = packLevelFor(packLevel);
 
   switch (target.toLowerCase()) {
     case "zip":
@@ -125,6 +144,77 @@ export async function convertArchive(
     default:
       throw new Error(`${target.toUpperCase()} is not a supported archive target.`);
   }
+}
+
+/** Different spellings of one format, so those files are not re-encoded for nothing. */
+function formatId(extension: string) {
+  const lower = extension.toLowerCase();
+  return lower === "jpeg" ? "jpg" : lower === "tif" ? "tiff" : lower;
+}
+
+function isImageEntry(path: string) {
+  // macOS stores resource forks as "__MACOSX/._photo.png"; they are not pictures.
+  if (path.startsWith("__MACOSX/") || path.split("/").pop()!.startsWith("._")) return false;
+  return getFileCategory(path) === "Image";
+}
+
+/**
+ * Converts the pictures inside a ZIP and packs everything into a new one. Only
+ * the extension of a converted picture changes; every other file, and any
+ * picture that cannot be converted, is carried over byte for byte.
+ */
+export async function convertZipImages(
+  file: File,
+  target: string,
+  convertImage: (image: File) => Promise<Blob>,
+  { packLevel, onProgress }: { packLevel?: number; onProgress?: (percent: number) => void } = {}
+): Promise<{ blob: Blob; note: string }> {
+  const entries = await readArchive(file);
+  const images = Object.keys(entries).filter(isImageEntry);
+  if (images.length === 0) throw new Error("There are no images in this ZIP.");
+
+  const pending = images.filter((path) => formatId(getExtension(path)) !== formatId(target));
+  const converted = new Map<string, Uint8Array>();
+  let failure: unknown;
+  // One at a time: a decoded picture is far larger than its file.
+  for (const [index, path] of pending.entries()) {
+    onProgress?.(Math.round(5 + (index / pending.length) * 85));
+    if (!canConvertTo(path, target.toUpperCase())) continue;
+    try {
+      const blob = await convertImage(new File([entries[path] as BlobPart], path.split("/").pop()!));
+      converted.set(path, new Uint8Array(await blob.arrayBuffer()));
+    } catch (err) {
+      console.warn(`[Archive] Kept ${path} as it was:`, err);
+      failure = err;
+    }
+  }
+  if (pending.length > 0 && converted.size === 0) {
+    throw failure ?? new Error(`These images cannot be converted to ${target.toUpperCase()}.`);
+  }
+
+  // Untouched files keep their names, so a.png steps aside when a.jpg is already
+  // there. Compared without case, as Windows and macOS do when unpacking.
+  const taken = new Set(Object.keys(entries).filter((path) => !converted.has(path)).map((path) => path.toLowerCase()));
+  const output: ArchiveEntries = {};
+  for (const [path, data] of Object.entries(entries)) {
+    const result = converted.get(path);
+    if (!result) {
+      output[path] = data;
+      continue;
+    }
+    const base = stripExtension(path);
+    let name = `${base}.${target}`;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base}_${n}.${target}`;
+    taken.add(name.toLowerCase());
+    output[name] = result;
+  }
+
+  const kept = pending.length - converted.size;
+  const note = pending.length === 0
+    ? `images were already ${target.toUpperCase()}`
+    : `${converted.size} ${converted.size === 1 ? "image" : "images"} converted${kept ? `, ${kept} could not be and ${kept === 1 ? "was" : "were"} kept` : ""}`;
+  const blob = new Blob([zipSync(output, { level: packLevelFor(packLevel) }) as BlobPart], { type: "application/zip" });
+  return { blob, note };
 }
 
 export interface ArchiveEntryInfo {

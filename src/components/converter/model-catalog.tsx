@@ -55,8 +55,8 @@ export function ModelCatalog({
       {isOpen && (
         <div className="w-72 bg-[#1f2228]/95 backdrop-blur-2xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden animate-in fade-in slide-in-from-top-2 duration-200">
           <div className="p-3 border-b border-white/5 bg-white/5 flex items-center justify-between">
-            <p className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Mesh Catalog</p>
-            <button onClick={() => onOpenChange(false)} className="text-neutral-500 hover:text-white">
+            <p className="text-[10px] font-black uppercase tracking-widest text-neutral-400">Models to show and download</p>
+            <button onClick={() => onOpenChange(false)} title="Close list" className="text-neutral-500 hover:text-white">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -85,7 +85,7 @@ export function ModelCatalog({
                   selectedId === model.id ? "bg-purple-600/15" : "hover:bg-white/5"
                 )}
               >
-                <button onClick={() => onToggle(model.id)} title="Show or hide in the viewport" className="flex items-center gap-3 flex-1 min-w-0 text-left">
+                <button onClick={() => onToggle(model.id)} title={model.visible ? "Hide (leaves it out of the download)" : "Show (includes it in the download)"} className="flex items-center gap-3 flex-1 min-w-0 text-left">
                   <div
                     className={cn(
                       "w-4 h-4 rounded border flex items-center justify-center transition-all shrink-0",
@@ -102,7 +102,7 @@ export function ModelCatalog({
                 </button>
                 <button
                   onClick={() => onSelect(selectedId === model.id ? null : model.id)}
-                  title="Select for the transform gizmo"
+                  title="Select to move, rotate or scale"
                   disabled={!model.visible}
                   className={cn(
                     "p-1.5 rounded-lg shrink-0 transition-all",

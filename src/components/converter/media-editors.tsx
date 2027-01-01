@@ -1,20 +1,23 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Crop as CropIcon, Scissors, Volume2, Check, Play, Pause, Box, FileArchive } from "lucide-react";
+import { X, Crop as CropIcon, Scissors, Volume2, Box, FileArchive } from "lucide-react";
 import { EditorControls } from "./editor-controls";
 import { useMediaProbe } from "./editor-output";
 import { findActivePreset, withoutPreset } from "@/lib/presets";
-import { cn, formatTime } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import type { EditOptions, Preset } from "@/lib/formats";
 import { cssFilterFor, quarterTurns } from "@/lib/conversion/native";
-import Cropper, { Area } from "react-easy-crop";
+import { CropBox, type CropArea } from "./crop-box";
+import { CROP_SHAPES } from "./editor-image-sections";
+import { ImagePreview, useImageSource } from "./image-preview";
+import { PlayerBar } from "./player-bar";
 
 export type EditorType = 'image' | 'video' | 'audio' | 'video-to-image' | 'archive' | 'model' | 'pdf';
 
 const TITLES: Partial<Record<EditorType, string>> = {
-  'video-to-image': 'Frame Selection',
+  'video-to-image': 'Save a Frame',
   archive: 'Archive Settings',
   model: 'Model Export Settings',
 };
@@ -26,80 +29,82 @@ interface MediaEditorModalProps {
   type: EditorType;
   targetFormat?: string;
   initialOptions?: EditOptions;
+  /** Turns a picture the browser cannot show into one it can. */
+  decodeImage?: (file: File) => Promise<Blob>;
   onSave: (options: EditOptions, targetFormat?: string) => void;
 }
 
-export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "", initialOptions, onSave }: MediaEditorModalProps) {
+export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "", initialOptions, decodeImage, onSave }: MediaEditorModalProps) {
   const [options, setOptions] = useState<EditOptions>(initialOptions || {});
   const [target, setTarget] = useState(targetFormat);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
+  const [currentTime, setCurrentTime] = useState(type === 'video-to-image' ? initialOptions?.frameTimestamp ?? 0 : 0);
   const [duration, setDuration] = useState(0);
 
   const probe = useMediaProbe(file, isOpen && type === 'video');
 
-  // Cropper State
-  const [crop, setCrop] = useState({ x: 0, y: 0 });
-  const [zoom, setZoom] = useState(1);
+  const [cropShape, setCropShape] = useState("free");
   const [isCropping, setIsCropping] = useState(false);
-  const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
+  const [isPicking, setIsPicking] = useState(false);
   const [videoSize, setVideoSize] = useState({ width: 0, height: 0 });
+  const image = useImageSource(file, isOpen && type === 'image', decodeImage);
 
   useEffect(() => {
-    if (isOpen) {
-      const url = URL.createObjectURL(file);
-      setPreviewUrl(url);
-      
-      if (type === 'image') {
-        const img = new Image();
-        img.onload = () => {
-          setImageSize({ width: img.width, height: img.height });
-        };
-        img.src = url;
-      }
-
-      return () => URL.revokeObjectURL(url);
-    }
-  }, [isOpen, file, type]);
-
-  useEffect(() => {
-    if (!isOpen) {
-      if (videoRef.current) videoRef.current.pause();
-      if (audioRef.current) audioRef.current.pause();
-      setIsPlaying(false);
-      setCurrentTime(0);
-      setDuration(0);
-    }
-  }, [isOpen]);
-
-  const onCropComplete = useCallback((_: Area, pixelCrop: Area) => {
-    setOptions(prev => ({
-      ...prev,
-      crop: {
-        x: pixelCrop.x,
-        y: pixelCrop.y,
-        width: pixelCrop.width,
-        height: pixelCrop.height
-      }
-    }));
-  }, []);
+    if (!isOpen) return;
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [isOpen, file]);
 
   // Live preview of the adjustments, composed the same way the engines apply them.
   // A CSS rotation does not change the layout box, so a picture turned on its
   // side is shrunk until its long edge fits where the short edge was.
-  const natural = type === 'image' ? imageSize : videoSize;
-  const sideways = quarterTurns(options) % 2 === 1 && natural.width > 0 && natural.height > 0;
-  const fit = sideways ? Math.min(natural.width / natural.height, natural.height / natural.width) : 1;
+  const sideways = quarterTurns(options) % 2 === 1 && videoSize.width > 0 && videoSize.height > 0;
+  const fit = sideways ? Math.min(videoSize.width / videoSize.height, videoSize.height / videoSize.width) : 1;
   const previewStyle = {
     filter: cssFilterFor(options),
     transform: `scale(${(options.flipH ? -1 : 1) * fit}, ${(options.flipV ? -1 : 1) * fit}) rotate(${quarterTurns(options) * 90}deg)`,
   };
 
+  const media = type === 'audio' ? audioRef : videoRef;
+  const seek = (seconds: number) => {
+    const time = duration ? Math.min(seconds, duration) : seconds;
+    setCurrentTime(time);
+    if (media.current && duration) media.current.currentTime = time;
+  };
+  // Clips recorded in a browser do not state their length; jumping past the end
+  // makes the player work it out, after which it returns to the start.
+  const measuring = useRef(false);
+  const measure = (el: HTMLMediaElement) => {
+    if (!Number.isFinite(el.duration)) {
+      if (!measuring.current) { measuring.current = true; el.currentTime = 1e7; }
+      return;
+    }
+    setDuration(el.duration);
+    const start = Math.min(currentTime, el.duration);
+    if (measuring.current || start) el.currentTime = start;
+    measuring.current = false;
+  };
+  const playback = {
+    onDurationChange: (e: React.SyntheticEvent<HTMLMediaElement>) => measure(e.currentTarget),
+    onTimeUpdate: (e: React.SyntheticEvent<HTMLMediaElement>) => { if (!measuring.current) setCurrentTime(e.currentTarget.currentTime); },
+    onPlay: () => setIsPlaying(true),
+    onPause: () => setIsPlaying(false),
+    onEnded: () => setIsPlaying(false),
+  };
+
+  const setCrop = (crop: CropArea) => {
+    const whole = crop.width === image.width && crop.height === image.height;
+    setOptions((prev) => ({ ...prev, crop: whole ? undefined : crop }));
+  };
+
   const handleSave = () => {
-    onSave(options, target !== targetFormat ? target : undefined);
+    // The frame on screen is the frame that is saved; the last instant of a clip has none.
+    const shown = duration ? Math.min(videoRef.current?.currentTime ?? currentTime, Math.max(0, duration - 0.05)) : currentTime;
+    onSave(type === 'video-to-image' ? { ...options, frameTimestamp: shown } : options, target !== targetFormat ? target : undefined);
     onClose();
   };
 
@@ -149,7 +154,7 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <button onClick={onClose} className="p-2.5 hover:bg-white/5 rounded-full transition-colors"><X className="w-6 h-6" /></button>
+                <button onClick={onClose} title="Close without saving" className="p-2.5 hover:bg-white/5 rounded-full transition-colors"><X className="w-6 h-6" /></button>
               </div>
             </div>
 
@@ -157,47 +162,19 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
             <div className="flex-1 min-h-0 overflow-y-auto md:overflow-hidden flex flex-col md:flex-row">
               {/* Preview Area */}
               <div className="md:flex-1 min-w-0 shrink-0 md:shrink bg-[#0a0c10] flex flex-col items-center justify-center p-6 md:p-8 relative min-h-[320px] overflow-hidden">
-                {type === 'image' && previewUrl && (
-                  <div className="relative w-full h-full flex items-center justify-center">
-                    {isCropping ? (
-                      <div className="w-full h-full relative bg-black/40 rounded-2xl overflow-hidden border border-white/5">
-                        <Cropper
-                          image={previewUrl}
-                          crop={crop}
-                          zoom={zoom}
-                          aspect={undefined}
-                          onCropChange={setCrop}
-                          onCropComplete={onCropComplete}
-                          onZoomChange={setZoom}
-                          classes={{
-                            containerClassName: "rounded-2xl",
-                            mediaClassName: "rounded-2xl",
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <div className="relative group transition-transform" style={previewStyle}>
-                         <img 
-                            src={previewUrl} 
-                            className="max-w-full max-h-[500px] rounded-2xl shadow-2xl object-contain border border-white/5" 
-                            alt="Preview" 
-                         />
-                         {options.crop && (
-                            <div 
-                               className="absolute border-2 border-[#e11d48] border-dashed pointer-events-none bg-[#e11d48]/5"
-                               style={{
-                                  left: `${(options.crop.x / imageSize.width) * 100}%`,
-                                  top: `${(options.crop.y / imageSize.height) * 100}%`,
-                                  width: `${(options.crop.width / imageSize.width) * 100}%`,
-                                  height: `${(options.crop.height / imageSize.height) * 100}%`,
-                               }}
-                            >
-                               <div className="absolute -top-6 left-0 bg-[#e11d48] text-[8px] font-black text-white px-2 py-0.5 rounded-t-md uppercase">Cropped Zone</div>
-                            </div>
-                         )}
-                      </div>
-                    )}
-                  </div>
+                {type === 'image' && (
+                  image.failed ? (
+                    <p className="text-sm font-bold text-neutral-400 text-center max-w-xs">This picture can&apos;t be previewed here. Your changes still apply when it converts.</p>
+                  ) : !image.url ? (
+                    <p className="text-sm font-bold text-neutral-500">Opening picture...</p>
+                  ) : isCropping ? (
+                    <CropBox url={image.url} image={image} crop={options.crop} aspect={CROP_SHAPES.find((s) => s.id === cropShape)?.aspect} onChange={setCrop} />
+                  ) : (
+                    <ImagePreview
+                      source={image} options={options}
+                      onPick={isPicking ? (hex) => { setOptions((prev) => ({ ...prev, transparencyColor: hex })); setIsPicking(false); } : undefined}
+                    />
+                  )
                 )}
                 {(type === 'video' || type === 'video-to-image') && previewUrl && (
                   <div className="w-full h-full min-h-0 flex flex-col gap-4">
@@ -207,51 +184,14 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
                         src={previewUrl} 
                         className="max-w-full max-h-[55vh] rounded-lg shadow-2xl"
                         style={type === 'video' ? previewStyle : undefined}
-                        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                        {...playback}
+                        playsInline
                         onLoadedMetadata={(e) => {
-                          setDuration(e.currentTarget.duration);
                           setVideoSize({ width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight });
                         }}
                       />
-                      {type === 'video-to-image' && (
-                         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                            <div className="w-24 h-24 border-2 border-[#e11d48] border-dashed rounded-full flex items-center justify-center bg-[#e11d48]/10 backdrop-blur-sm animate-pulse">
-                               <Check className="w-10 h-10 text-white" />
-                            </div>
-                         </div>
-                      )}
                     </div>
-                    
-                    {/* Video Controls */}
-                    <div className="shrink-0 bg-black/60 backdrop-blur-md rounded-2xl p-4 border border-white/5 flex flex-col gap-3">
-                       <div className="flex items-center gap-4">
-                         <button 
-                           onClick={() => {
-                             if (videoRef.current?.paused) {
-                               videoRef.current.play();
-                               setIsPlaying(true);
-                             } else {
-                               videoRef.current?.pause();
-                               setIsPlaying(false);
-                             }
-                           }}
-                           className="w-10 h-10 shrink-0 bg-[#e11d48] rounded-full flex items-center justify-center hover:scale-105 active:scale-95 transition-all"
-                         >
-                           {isPlaying ? <Pause className="w-5 h-5 fill-white" /> : <Play className="w-5 h-5 fill-white ml-0.5" />}
-                         </button>
-                         <div className="flex-1 min-w-0 h-1.5 bg-white/10 rounded-full relative overflow-hidden group cursor-pointer" onClick={(e) => {
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const x = e.clientX - rect.left;
-                            const pct = x / rect.width;
-                            if (videoRef.current) videoRef.current.currentTime = pct * duration;
-                         }}>
-                            <div className="absolute inset-y-0 left-0 bg-[#e11d48]" style={{ width: `${duration ? Math.min(100, (currentTime / duration) * 100) : 0}%` }} />
-                         </div>
-                         <span className="text-[10px] font-mono font-bold text-neutral-400 shrink-0 whitespace-nowrap">
-                           {formatTime(currentTime, 1)} / {formatTime(duration, 1)}
-                         </span>
-                       </div>
-                    </div>
+                    <PlayerBar media={videoRef} isPlaying={isPlaying} time={currentTime} duration={duration} step={1 / 30} onSeek={seek} />
                   </div>
                 )}
                 {type === 'audio' && previewUrl && (
@@ -266,40 +206,10 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
                     <audio 
                       ref={audioRef}
                       src={previewUrl}
-                      onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                      onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+                      {...playback}
                     />
-
-                    {/* Audio Controls */}
-                    <div className="w-full max-w-lg bg-black/60 backdrop-blur-md rounded-2xl p-4 border border-white/5 flex flex-col gap-3">
-                       <div className="flex items-center gap-4">
-                         <button 
-                           onClick={() => {
-                             const el = audioRef.current;
-                             if (el?.paused) {
-                               el.play();
-                               setIsPlaying(true);
-                             } else {
-                               el?.pause();
-                               setIsPlaying(false);
-                             }
-                           }}
-                           className="w-10 h-10 bg-[#e11d48] rounded-full flex items-center justify-center hover:scale-105 active:scale-95 transition-all shrink-0"
-                         >
-                           {isPlaying ? <Pause className="w-5 h-5 fill-white" /> : <Play className="w-5 h-5 fill-white ml-0.5" />}
-                         </button>
-                         <div className="flex-1 min-w-0 h-1.5 bg-white/10 rounded-full relative overflow-hidden group cursor-pointer" onClick={(e) => {
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const x = e.clientX - rect.left;
-                            const pct = x / rect.width;
-                            if (audioRef.current) audioRef.current.currentTime = pct * duration;
-                         }}>
-                            <div className="absolute inset-y-0 left-0 bg-[#e11d48]" style={{ width: `${duration ? Math.min(100, (currentTime / duration) * 100) : 0}%` }} />
-                         </div>
-                         <span className="text-[10px] font-mono font-bold text-neutral-400 shrink-0 whitespace-nowrap">
-                           {formatTime(currentTime, 1)} / {formatTime(duration, 1)}
-                         </span>
-                       </div>
+                    <div className="w-full max-w-lg">
+                      <PlayerBar media={audioRef} isPlaying={isPlaying} time={currentTime} duration={duration} step={0.01} onSeek={seek} />
                     </div>
                   </div>
                 )}
@@ -328,6 +238,12 @@ export function MediaEditorModal({ isOpen, onClose, file, type, targetFormat = "
                 duration={duration}
                 isCropping={isCropping}
                 setIsCropping={setIsCropping}
+                cropShape={cropShape}
+                setCropShape={setCropShape}
+                isPicking={isPicking}
+                setIsPicking={setIsPicking}
+                natural={type === 'image' ? image : videoSize}
+                onSeek={seek}
                 onClose={onClose}
                 onSave={handleSave}
               />

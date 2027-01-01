@@ -1,5 +1,7 @@
 import type { EditOptions } from "@/lib/formats";
-import { colorBitsFor } from "@/lib/compression";
+import { getExtension } from "@/lib/utils";
+import { colorBitsFor, DEFAULT_IMAGE_QUALITY } from "@/lib/compression";
+import { canKeepExif, copyExif } from "./exif";
 
 /**
  * Native browser conversions — canvas and WebAudio only.
@@ -73,57 +75,111 @@ function reduceColorDepth(canvas: HTMLCanvasElement, bits: number) {
   ctx.putImageData(image, 0, 0);
 }
 
-/** Applies crop, rotation, flips and colour filters, then resolution or percentage scaling. */
-function drawToCanvas(img: CanvasImageSource, natural: { width: number; height: number }, options: EditOptions = {}) {
-  const crop = options.crop;
-  const turns = quarterTurns(options);
-  const sideways = turns % 2 === 1;
-  // Sizes below describe the picture after rotation.
-  const sourceW = sideways ? crop?.height || natural.height : crop?.width || natural.width;
-  const sourceH = sideways ? crop?.width || natural.width : crop?.height || natural.height;
+/** Largest size with the same proportions that fits the box. */
+function fitWithin(width: number, height: number, boxW: number, boxH: number) {
+  const factor = Math.min(boxW / width, boxH / height);
+  return { width: width * factor, height: height * factor };
+}
 
-  let targetW = sourceW;
-  let targetH = sourceH;
+/** Pixel size of the finished picture: after the crop and rotation, then resized without stretching. */
+export function outputSize(natural: { width: number; height: number }, options: EditOptions) {
+  const base = options.crop ?? natural;
+  const sideways = quarterTurns(options) % 2 === 1;
+  let size = { width: sideways ? base.height : base.width, height: sideways ? base.width : base.height };
   if (options.resolution) {
+    // A negative component (e.g. "480x-2") leaves that side free.
     const [w, h] = options.resolution.split("x").map(Number);
-    // A negative component (e.g. "480x-2") means "keep the aspect ratio".
-    if (w > 0 && h > 0) {
-      targetW = w;
-      targetH = h;
-    } else if (w > 0) {
-      targetW = w;
-      targetH = Math.round((sourceH * w) / sourceW);
-    } else if (h > 0) {
-      targetH = h;
-      targetW = Math.round((sourceW * h) / sourceH);
-    }
-  } else if (options.scalePercent && options.scalePercent !== 100) {
-    targetW = Math.max(1, Math.round(sourceW * (options.scalePercent / 100)));
-    targetH = Math.max(1, Math.round(sourceH * (options.scalePercent / 100)));
+    if (w > 0 || h > 0) size = fitWithin(size.width, size.height, w > 0 ? w : Infinity, h > 0 ? h : Infinity);
+  } else if (options.scalePercent) {
+    size = { width: size.width * (options.scalePercent / 100), height: size.height * (options.scalePercent / 100) };
   }
+  return { width: Math.max(1, Math.round(size.width)), height: Math.max(1, Math.round(size.height)) };
+}
 
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(targetW));
-  canvas.height = Math.max(1, Math.round(targetH));
+export const DEFAULT_SIMILARITY = 0.1;
+export const DEFAULT_BLEND = 0.1;
+
+/** Makes every pixel close to the chosen colour transparent, matching FFmpeg's `colorkey`. */
+export function removeColor(ctx: CanvasRenderingContext2D, options: EditOptions) {
+  const hex = /^#?([0-9a-f]{6})$/i.exec(options.transparencyColor ?? "")?.[1];
+  if (!hex) return;
+  const key = [0, 2, 4].map((at) => parseInt(hex.slice(at, at + 2), 16));
+  const similarity = options.transparencySimilarity ?? DEFAULT_SIMILARITY;
+  const blend = options.transparencyBlend ?? DEFAULT_BLEND;
+  const image = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
+  const data = image.data;
+  const full = 255 * Math.sqrt(3);
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i] - key[0];
+    const g = data[i + 1] - key[1];
+    const b = data[i + 2] - key[2];
+    const distance = Math.sqrt(r * r + g * g + b * b) / full;
+    const keep = blend > 0.0001 ? Math.min(1, Math.max(0, (distance - similarity) / blend)) : distance > similarity ? 1 : 0;
+    data[i + 3] *= keep;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+function context2d(canvas: HTMLCanvasElement) {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas 2D context unavailable.");
+  return ctx;
+}
+
+interface DrawExtras {
+  /** Centres the picture on a square of this size, leaving the rest transparent. */
+  square?: number;
+  /** Painted behind the picture, for formats without transparency. */
+  background?: string;
+}
+
+/** Applies colour removal, crop, rotation, flips and colour filters, then resizing. */
+function drawToCanvas(source: CanvasImageSource, natural: { width: number; height: number }, options: EditOptions = {}, extras: DrawExtras = {}) {
+  let img = source;
+  if (options.transparencyColor) {
+    const keyed = document.createElement("canvas");
+    keyed.width = natural.width;
+    keyed.height = natural.height;
+    const ctx = context2d(keyed);
+    ctx.drawImage(source, 0, 0, natural.width, natural.height);
+    removeColor(ctx, options);
+    img = keyed;
+  }
+
+  const { square, background } = extras;
+  const size = outputSize(natural, square ? { ...options, resolution: `${square}x${square}` } : options);
+  const canvas = document.createElement("canvas");
+  canvas.width = square ?? size.width;
+  canvas.height = square ?? size.height;
+  const ctx = context2d(canvas);
+  if (background) {
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
   ctx.imageSmoothingQuality = "high";
   ctx.filter = cssFilterFor(options);
 
   // Draw centred so rotation and mirroring pivot on the middle of the frame.
-  const drawW = sideways ? canvas.height : canvas.width;
-  const drawH = sideways ? canvas.width : canvas.height;
+  const turns = quarterTurns(options);
+  const drawW = turns % 2 === 1 ? size.height : size.width;
+  const drawH = turns % 2 === 1 ? size.width : size.height;
+  const crop = options.crop ?? { x: 0, y: 0, ...natural };
   ctx.translate(canvas.width / 2, canvas.height / 2);
   ctx.scale(options.flipH ? -1 : 1, options.flipV ? -1 : 1);
   ctx.rotate((turns * Math.PI) / 2);
-  if (crop) {
-    ctx.drawImage(img, crop.x, crop.y, crop.width, crop.height, -drawW / 2, -drawH / 2, drawW, drawH);
-  } else {
-    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-  }
+  ctx.drawImage(img, crop.x, crop.y, crop.width, crop.height, -drawW / 2, -drawH / 2, drawW, drawH);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.filter = "none";
   return canvas;
+}
+
+/** JPEG has no transparency; clear areas would come out black without this. */
+const backgroundFor = (mime: string) => (mime === "image/jpeg" ? "#ffffff" : undefined);
+
+/** Encodes the canvas with the quality settings for its format. */
+function encodeCanvas(canvas: HTMLCanvasElement, target: string, options: EditOptions) {
+  if (options.compression) reduceColorDepth(canvas, colorBitsFor(target, options.compression));
+  return canvasToBlob(canvas, CANVAS_MIME[target.toLowerCase()], (options.quality ?? DEFAULT_IMAGE_QUALITY) / 100);
 }
 
 /** Image -> image (PNG/JPG/WEBP) without touching FFmpeg. Also covers SVG input. */
@@ -132,9 +188,9 @@ export async function convertImageNative(file: File, target: string, options: Ed
   if (!mime) throw new Error(`${target.toUpperCase()} is not a canvas-encodable format.`);
   const img = await loadImage(file, file.name.toLowerCase().endsWith(".svg") ? "image/svg+xml" : undefined);
   const natural = { width: img.naturalWidth || 1024, height: img.naturalHeight || 1024 };
-  const canvas = drawToCanvas(img, natural, options);
-  if (options.compression) reduceColorDepth(canvas, colorBitsFor(target, options.compression));
-  return canvasToBlob(canvas, mime, (options.quality ?? 92) / 100);
+  const canvas = drawToCanvas(img, natural, options, { background: backgroundFor(mime) });
+  const blob = await encodeCanvas(canvas, target, options);
+  return options.preserveMetadata && canKeepExif(getExtension(file.name), target) ? copyExif(file, blob, canvas) : blob;
 }
 
 const ICO_SIZES = [16, 32, 48, 64, 128, 256];
@@ -146,7 +202,7 @@ export async function convertToIco(file: File, options: EditOptions = {}): Promi
 
   const entries = await Promise.all(
     ICO_SIZES.map(async (size) => {
-      const canvas = drawToCanvas(img, natural, { ...options, resolution: `${size}x${size}`, scalePercent: undefined });
+      const canvas = drawToCanvas(img, natural, options, { square: size });
       const blob = await canvasToBlob(canvas, "image/png");
       return { size, data: new Uint8Array(await blob.arrayBuffer()) };
     })
@@ -206,8 +262,8 @@ export async function grabVideoFrame(file: File, target: string, options: EditOp
       });
     }
 
-    const canvas = drawToCanvas(video, { width: video.videoWidth, height: video.videoHeight }, options);
-    return await canvasToBlob(canvas, mime, (options.quality ?? 92) / 100);
+    const canvas = drawToCanvas(video, { width: video.videoWidth, height: video.videoHeight }, options, { background: backgroundFor(mime) });
+    return await encodeCanvas(canvas, target, options);
   } finally {
     video.removeAttribute("src");
     video.load();

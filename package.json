@@ -32,7 +32,6 @@
     "pdfjs-dist": "^6.2.108",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "react-easy-crop": "^5.2.0",
     "tailwind-merge": "^3.6.0",
     "three": "^0.184.0",
     "zustand": "^5.0.14"

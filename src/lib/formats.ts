@@ -3,7 +3,7 @@ import { getExtension } from "./utils";
 export type Category = "Image" | "3D Model" | "Document" | "Video" | "Audio" | "Archive" | "Unrecognized";
 
 export const FORMAT_CATEGORIES: Record<Category, string[]> = {
-  "Image": ["PNG", "JPG", "JPEG", "WEBP", "GIF", "TIFF", "BMP", "SVG", "ICO", "AVIF"],
+  "Image": ["PNG", "JPG", "JPEG", "WEBP", "GIF", "TIFF", "TIF", "BMP", "SVG", "ICO", "AVIF"],
   "3D Model": ["GLB", "GLTF", "OBJ", "STL", "FBX", "DAE", "3MF", "PLY", "SZS", "MDL0"],
   "Document": ["PDF", "DOCX", "DOC", "TXT", "RTF", "MD"],
   "Video": ["MP4", "WEBM", "MKV", "MOV", "AVI", "TS", "M4V"],
@@ -12,8 +12,10 @@ export const FORMAT_CATEGORIES: Record<Category, string[]> = {
   "Unrecognized": []
 };
 
-export const IMAGE_TARGETS = ["PNG", "JPG", "JPEG", "WEBP", "GIF", "TIFF", "BMP", "ICO"];
-export const RASTER_TARGETS = ["PNG", "JPG", "JPEG", "WEBP"];
+export const IMAGE_TARGETS = ["PNG", "JPG", "WEBP", "GIF", "TIFF", "BMP", "ICO"];
+export const RASTER_TARGETS = ["PNG", "JPG", "WEBP"];
+/** Picture formats that can store transparency. */
+export const ALPHA_TARGETS = ["PNG", "WEBP", "GIF", "TIFF", "ICO"];
 export const VIDEO_TARGETS = ["MP4", "WEBM", "MKV", "MOV", "AVI"];
 export const AUDIO_TARGETS = ["MP3", "WAV", "FLAC", "OGG", "M4A"];
 export const MODEL_TARGETS = ["GLB", "GLTF", "OBJ", "STL"];
@@ -145,8 +147,15 @@ export interface EditOptions {
   targetSizeMB?: number;
   /** Shrinks the picture until its short side fits; never enlarges. */
   maxShortSide?: number;
-  /** Spend far longer encoding for a cleaner picture at the same size. */
+  /** Keep `maxShortSide` even when a size limit would favour a smaller picture. */
+  fixedResolution?: boolean;
+  /** Spend far longer encoding for a cleaner picture at the same size. On by default under a size limit. */
   bestQuality?: boolean;
+  /** Set by the planner: bytes to aim for, and the share of them that is not video. */
+  sizeTarget?: number;
+  fixedBytes?: number;
+  /** Set by the planner: frame sizes worth comparing (largest first) and where to sample the source. */
+  sizeTrial?: SizeTrial;
   /** Set by the planner: the source audio already fits and is kept as it is. */
   copyAudio?: boolean;
   fps?: number;
@@ -155,6 +164,14 @@ export interface EditOptions {
   frameTimestamp?: number;
   subtitles?: SubtitleCue[];
   subtitleName?: string;
+}
+
+export interface SizeTrial {
+  sizes: string[];
+  fps: number;
+  /** Sample positions and length, in seconds of the source. */
+  starts: number[];
+  length: number;
 }
 
 export function getFileCategory(fileName: string): Category {
@@ -186,9 +203,10 @@ export function allowedTargets(fileName: string): Partial<Record<Category, strin
     case "Archive":
       if (ext === "rar" || ext === "7z") return {}; // no client-side reader for these containers
       // ZIPs are usually model bundles here, so the 3D tab leads; plain
-      // tarballs are more likely to just need repacking.
+      // tarballs are more likely to just need repacking. An image target
+      // converts the pictures inside a ZIP and keeps everything else.
       return ext === "zip"
-        ? { "3D Model": MODEL_TARGETS, "Archive": ARCHIVE_TARGETS }
+        ? { "3D Model": MODEL_TARGETS, "Archive": ARCHIVE_TARGETS, "Image": IMAGE_TARGETS }
         : { "Archive": ARCHIVE_TARGETS, "3D Model": MODEL_TARGETS };
     case "Document":
       if (ext === "pdf") return { "Document": ["PDF", "TXT", "DOCX"], "Image": RASTER_TARGETS };
@@ -200,6 +218,22 @@ export function allowedTargets(fileName: string): Partial<Record<Category, strin
     default:
       return {};
   }
+}
+
+/** True when this file can be converted to `format`. */
+export function canConvertTo(fileName: string, format: string) {
+  return Object.values(allowedTargets(fileName)).some((formats) => formats.includes(format));
+}
+
+/** Every format at least one of these files can become, grouped by category. */
+export function combinedTargets(fileNames: string[]): Partial<Record<Category, string[]>> {
+  const all = fileNames.map(allowedTargets);
+  const combined: Partial<Record<Category, string[]>> = {};
+  for (const category of Object.keys(FORMAT_CATEGORIES) as Category[]) {
+    const formats = new Set(all.flatMap((targets) => targets[category] ?? []));
+    if (formats.size > 0) combined[category] = [...formats];
+  }
+  return combined;
 }
 
 /** True when Omni has an engine that can convert this file to something. */
@@ -224,10 +258,10 @@ export const PRESETS: Preset[] = [
   {
     id: "discord",
     label: "Discord 10 MB",
-    hint: "Sharpest MP4 that fits",
+    hint: "1080p MP4 that fills the limit",
     target: "MP4",
     categories: ["Video"],
-    options: { targetSizeMB: 10, audioBitrate: "128k" },
+    options: { targetSizeMB: 10, maxShortSide: 1080, fixedResolution: true, audioBitrate: "128k" },
   },
   {
     id: "whatsapp",

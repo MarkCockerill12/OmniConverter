@@ -15,6 +15,17 @@ export const COMPRESSION_LEVELS: { id: CompressionLevel; label: string }[] = [
   { id: "smallest", label: "Smallest" },
 ];
 
+/** Quality of JPG and WEBP pictures when nothing else is chosen. */
+export const DEFAULT_IMAGE_QUALITY = 92;
+
+const FIXED_IMAGE_TARGETS = new Set(["gif", "bmp", "ico", "tiff"]);
+
+/** False for picture formats whose encoder has nothing to adjust. */
+export const hasCompression = (target: string) => !FIXED_IMAGE_TARGETS.has(target.toLowerCase());
+
+/** True for picture formats with an adjustable quality. */
+export const isLossyImage = (target: string) => /^(jpe?g|webp)$/i.test(target);
+
 const STEP: Record<CompressionLevel, number> = { lossless: 0, balanced: 1, small: 2, smallest: 3 };
 const pick = <T,>(level: CompressionLevel, values: [T, T, T, T]) => values[STEP[level]];
 
@@ -30,8 +41,6 @@ export function imageQualityFor(target: string, level: CompressionLevel): number
     case "webp":
       // Chromium's WebP encoder switches to true lossless at quality 100.
       return pick(level, [100, 80, 65, 45]);
-    case "tiff":
-      return pick(level, [100, 85, 70, 55]);
     default:
       return undefined;
   }
@@ -109,8 +118,12 @@ export function resolveCompression(options: EditOptions, target: string): EditOp
 
 /** One line telling the user what a level will actually do to this output. */
 export function describeCompression(category: Category, target: string, level: CompressionLevel | undefined): string {
-  if (!level) return "Off: the encoder's defaults are used.";
   const lower = target.toLowerCase();
+  if (!level) {
+    if (isLossyImage(lower)) return "Pick a level, or set the exact quality below.";
+    if (lower === "png") return "Off: every pixel is kept.";
+    return "Off: standard quality.";
+  }
   const lossless = level === "lossless";
 
   if (category === "Archive") return "Archives are always lossless; use the pack level below.";
@@ -133,7 +146,7 @@ export function describeCompression(category: Category, target: string, level: C
     return lossless ? "JPEG has no lossless mode; this uses its maximum quality." : `JPEG quality ${imageQualityFor(lower, level)}.`;
   }
   if (lower === "webp") return lossless ? "Lossless WebP: every pixel is kept." : `WebP quality ${imageQualityFor(lower, level)}.`;
-  if (lower === "gif" || lower === "bmp" || lower === "ico") return "This format has no adjustable compression.";
+  if (!hasCompression(lower)) return "This format has no adjustable compression.";
   if (PCM_TARGETS.has(lower)) {
     const shape = pcmShapeFor(lower, level);
     if (!shape.sampleRate) return lower === "flac" ? "FLAC: bit-exact audio at roughly half the size of WAV." : "WAV is uncompressed; pick FLAC for lossless savings.";

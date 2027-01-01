@@ -35,20 +35,23 @@ Omni is a high-performance web suite designed for media manipulation and 3D visu
   | `3D` / `DOC` / `PACK` | Three.js, pdf.js, fflate | models, documents, archives |
 - **Privacy First:** No files are ever uploaded to a server for processing; your data stays in your browser.
 - **Parallel queue:** up to three jobs at once (FFmpeg work is serialised internally), with per-file downloads and a **Download all (.zip)** button.
+- **Set all to…:** pick one format for every file in the queue that supports it.
 - **The queue survives a refresh** — files, formats and edits are kept in IndexedDB.
 - **Conversion matrix:**
   | Source | Targets |
   | --- | --- |
-  | Image (PNG/JPG/WEBP/GIF/TIFF/BMP/ICO/AVIF) | PNG, JPG, JPEG, WEBP, GIF, TIFF, BMP, ICO, PDF |
+  | Image (PNG/JPG/WEBP/GIF/TIFF/BMP/ICO/AVIF) | PNG, JPG, WEBP, GIF, TIFF, BMP, ICO, PDF |
   | SVG | PNG, JPG, WEBP, ICO, PDF |
   | Video (MP4/WEBM/MKV/MOV/AVI/TS) | video, audio, GIF, or a single frame as an image |
   | Audio (MP3/WAV/FLAC/OGG/M4A/AAC/OPUS) | MP3, WAV, FLAC, OGG, M4A |
   | PDF | PNG, JPG, WEBP (multi-page ⇒ ZIP), TXT |
   | 3D (GLB/GLTF/OBJ/STL/FBX/DAE/MDL0) | GLB, GLTF, OBJ, STL |
   | Archive (ZIP/SZS/TAR/GZ) | ZIP, TAR, GZ — or unpacked and merged into a model |
+  | Images inside a ZIP | PNG, JPG, WEBP, GIF, TIFF, BMP, ICO, in a new ZIP with the same folders and all other files kept |
 
 ### 4. Editor
-Crop, trim, colour-key, scale by percentage, encoder quality, EXIF stripping, frame rate,
+Free or fixed-shape crop, rotate and mirror, colour adjustments, removing a colour to make it
+transparent, trim, resize without stretching, compression, optional photo details (EXIF), frame rate,
 playback speed, target file size (bitrate solved from the clip duration), `.srt`/`.vtt`
 burn-in, and one-click presets (Discord 10 MB, WhatsApp 16 MB, Instagram 1:1, Web 720p,
 Share GIF, Podcast MP3, Web image, Thumbnail).

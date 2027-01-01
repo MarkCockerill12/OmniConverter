@@ -1,4 +1,4 @@
-import type { CompressionLevel, EditOptions } from "./formats";
+import type { CompressionLevel, EditOptions, SizeTrial } from "./formats";
 import { resolveCompression } from "./compression";
 
 /**
@@ -45,14 +45,24 @@ const H264_CONTAINERS = new Set(["mp4", "mov", "mkv"]);
 /** Codecs that need noticeably fewer bits than H.264 for the same picture. */
 const EFFICIENT_CODECS = new Set(["hevc", "vp9", "av1"]);
 
-/** Share of a size limit given to the streams; the rest covers the container. */
-const STREAM_SHARE = 0.96;
+/** Share of a size limit to fill: 9.9 MB out of 10. */
+const FILL = 0.99;
+/** Container bookkeeping per frame of video and per second of audio. */
+const FRAME_OVERHEAD = 12;
+const AUDIO_OVERHEAD = 400;
+/** Beyond this multiple of the source bitrate a re-encode is indistinguishable from it. */
+const TRANSPARENT_GAIN = 3;
+/** Smooth motion is worth its bits down to here; below it, 60 fps is halved. */
+const MIN_SMOOTH_BITRATE = 400_000;
 const MIN_VIDEO_BITRATE = 50_000;
-/** Below this many bits per pixel a smaller, sharper frame scores better (VMAF). */
+/** Typical bits per pixel at which a smaller frame starts to look better; the size trial refines it. */
 const DOWNSCALE_BPP = 0.045;
 const TIGHT_BPP = 0.03;
 /** Short-side heights tried in turn when bits are scarce. */
-const LADDER = [1080, 720, 540, 480, 360, 240];
+const LADDER = [1080, 900, 720, 540, 480, 360, 240];
+/** Seconds per sample of the size trial, and how many are taken. */
+const SAMPLE_SECONDS = 1.5;
+const SAMPLES = 3;
 /** Bitrates at 1080p30; other sizes scale sublinearly, as detail does. */
 const LEVEL_BITRATE: Record<Exclude<CompressionLevel, "lossless">, number> = { balanced: 6_000_000, small: 3_700_000, smallest: 2_000_000 };
 /** Most of the source bitrate each level may spend. */
@@ -65,9 +75,12 @@ export function hasRateControl(options: EditOptions) {
   return !!options.targetSizeMB || !!options.videoBitrate || (!!options.compression && options.compression !== "lossless");
 }
 
-/** The slow software encoder writes H.264 only and cannot burn in subtitles. */
+/** A size limit is a promise of the best picture that fits, so the software encoder is its default. */
+export const wantsBestQuality = (options: EditOptions) => options.bestQuality ?? !!options.targetSizeMB;
+
+/** The software encoder writes H.264 only. */
 export function usesBestQuality(options: EditOptions, target: string) {
-  return !!options.bestQuality && hasRateControl(options) && H264_CONTAINERS.has(target.toLowerCase()) && !options.subtitles?.length;
+  return wantsBestQuality(options) && hasRateControl(options) && H264_CONTAINERS.has(target.toLowerCase());
 }
 
 const even = (value: number) => Math.max(2, Math.round(value / 2) * 2);
@@ -118,6 +131,13 @@ function audioShare(total: number, wanted: number) {
   return Math.min(wanted, ceiling);
 }
 
+/** Evenly spread samples of the part being kept; a short clip is sampled in one piece. */
+function samplePoints(start: number, seconds: number) {
+  if (seconds <= SAMPLES * SAMPLE_SECONDS * 1.5) return { starts: [start], length: Math.min(seconds, SAMPLES * SAMPLE_SECONDS) };
+  const part = seconds / SAMPLES;
+  return { starts: Array.from({ length: SAMPLES }, (_, i) => start + part * (i + 0.5) - SAMPLE_SECONDS / 2), length: SAMPLE_SECONDS };
+}
+
 /** Null when the request leaves the bitrate to the encoder, or has nothing to do with video. */
 export function planVideo(probe: MediaProbe, request: EditOptions, targetFormat: string): VideoPlan | null {
   const target = targetFormat.toLowerCase();
@@ -139,12 +159,15 @@ export function planVideo(probe: MediaProbe, request: EditOptions, targetFormat:
       mode: "copy", ...source, fps: probe.fps, duration,
       videoBitrate: probe.videoBitrate, audioBitrate: hasAudio ? probe.audioBitrate : 0,
       estimatedBytes: probe.size, tight: false, fits: true,
-      options: { ...options, videoBitrate: undefined, audioBitrate: undefined, bestQuality: undefined },
+      options: { ...options, videoBitrate: undefined, audioBitrate: undefined, bestQuality: false },
     };
   }
 
   // Audio.
-  const totalBitrate = options.targetSizeMB ? (limitBytes * 8 * STREAM_SHARE) / duration : Infinity;
+  const sourceFps = probe.fps || 30;
+  const capFps = options.targetSizeMB ? Math.min(60, sourceFps) : sourceFps;
+  const overhead = 2000 + duration * ((options.fps ?? capFps) * FRAME_OVERHEAD + (hasAudio ? AUDIO_OVERHEAD : 0));
+  const totalBitrate = options.targetSizeMB ? Math.max(0, (limitBytes * FILL - overhead) * 8) / duration : Infinity;
   const wantedAudio = (parseInt(options.audioBitrate || "128k", 10) || 128) * 1000;
   let audioBitrate = hasAudio ? audioShare(totalBitrate, wantedAudio) : 0;
   const copyAudio = hasAudio && canCopyAudio(probe, target, options) && probe.audioBitrate <= audioBitrate * 1.1;
@@ -153,12 +176,11 @@ export function planVideo(probe: MediaProbe, request: EditOptions, targetFormat:
   // Video. More bits than the source carries cannot add detail back.
   const gain = h264 && EFFICIENT_CODECS.has(probe.videoCodec ?? "") ? 1.4 : 1;
   const sourceCeiling = probe.videoBitrate > 0 ? probe.videoBitrate * gain : Infinity;
-  const sourceFps = probe.fps || 30;
   const chosen = requestedSize(source, options);
   const start = chosen ?? shrinkTo(source.width, source.height, options.maxShortSide ?? Infinity);
 
   let videoBitrate: number;
-  if (options.targetSizeMB) videoBitrate = Math.min(totalBitrate - audioBitrate, sourceCeiling);
+  if (options.targetSizeMB) videoBitrate = Math.min(totalBitrate - audioBitrate, sourceCeiling * TRANSPARENT_GAIN);
   else if (options.videoBitrate) videoBitrate = Math.min(options.videoBitrate, sourceCeiling);
   else {
     const level = options.compression as Exclude<CompressionLevel, "lossless">;
@@ -171,19 +193,31 @@ export function planVideo(probe: MediaProbe, request: EditOptions, targetFormat:
 
   // Frame size and rate, chosen only under a size limit and only downwards.
   let size = start;
-  let fps = options.fps ?? sourceFps;
+  let fps = options.fps ?? capFps;
+  let sizeTrial: SizeTrial | undefined;
   if (options.targetSizeMB) {
-    if (!options.fps && fps > 40 && videoBitrate / (Math.min(1280 * 720, size.width * size.height) * fps) < DOWNSCALE_BPP) fps = 30;
-    if (!chosen) {
+    if (!options.fps && fps > 40 && videoBitrate < MIN_SMOOTH_BITRATE) fps /= 2;
+    if (!chosen && !options.fixedResolution) {
+      // Larger pictures look no sharper on the screens these files are watched on.
+      size = shrinkTo(size.width, size.height, LADDER[0]);
       const rungs = [size, ...LADDER.filter((s) => s < Math.min(size.width, size.height)).map((s) => shrinkTo(size.width, size.height, s))];
-      size = rungs.find((r) => videoBitrate / (r.width * r.height * fps) >= DOWNSCALE_BPP) ?? rungs[rungs.length - 1];
+      const found = rungs.findIndex((r) => videoBitrate / (r.width * r.height * fps) >= DOWNSCALE_BPP);
+      const guess = found < 0 ? rungs.length - 1 : found;
+      size = rungs[guess];
+      const nearby = rungs.slice(Math.max(0, guess - 2), guess + 4);
+      // A huge budget needs no trial: every size would look perfect.
+      if (usesBestQuality(options, target) && nearby.length > 1 && !(guess === 0 && videoBitrate / (size.width * size.height * fps) > 0.25)) {
+        sizeTrial = { sizes: nearby.map((r) => `${r.width}x${r.height}`), fps, ...samplePoints(options.trimStart ?? 0, duration * speed) };
+      }
     }
   }
 
+  const fixedBytes = options.targetSizeMB ? (audioBitrate * duration) / 8 + overhead : 0;
+  const estimatedBytes = (videoBitrate * duration) / 8 + (fixedBytes || (audioBitrate * duration) / 8);
   const resized = !chosen && (size.width < source.width - 1 || size.height < source.height - 1);
   return {
     mode: "encode", ...size, fps, duration, videoBitrate, audioBitrate,
-    estimatedBytes: ((videoBitrate + audioBitrate) * duration) / 8,
+    estimatedBytes,
     tight: videoBitrate / (size.width * size.height * fps) < TIGHT_BPP && videoBitrate < sourceCeiling * 0.9,
     fits,
     options: {
@@ -191,6 +225,7 @@ export function planVideo(probe: MediaProbe, request: EditOptions, targetFormat:
       videoBitrate,
       audioBitrate: hasAudio ? `${Math.max(32, Math.round(audioBitrate / 1000))}k` : options.audioBitrate,
       copyAudio: copyAudio || undefined,
+      ...(options.targetSizeMB ? { sizeTarget: estimatedBytes, fixedBytes, sizeTrial } : {}),
       ...(resized ? { resolution: `${size.width}x${size.height}` } : {}),
       ...(options.fps || fps !== sourceFps ? { fps } : {}),
     },
@@ -215,14 +250,10 @@ export function sizeLimit(sourceBytes: number, options: EditOptions): number {
   return options.compression && options.compression !== "lossless" && !enlarges ? sourceBytes : Infinity;
 }
 
-/** Scales the video bitrate so the next attempt lands under the limit. */
-export function tighten(options: EditOptions, producedBytes: number, limitBytes: number): EditOptions {
+/** Scales the video bitrate so the next attempt lands on `aimBytes`. */
+export function retarget(options: EditOptions, producedBytes: number, aimBytes: number): EditOptions {
   const video = options.videoBitrate ?? 2_500_000;
   const audio = options.mute ? 0 : (parseInt(options.audioBitrate || "128k", 10) || 128) * 1000;
-  const next = (video + audio) * (limitBytes / producedBytes) * 0.95 - audio;
-  return { ...options, videoBitrate: Math.round(Math.max(MIN_VIDEO_BITRATE, Math.min(next, video * 0.9))) };
+  const next = Math.min(video * 4, (video + audio) * (aimBytes / producedBytes) - audio);
+  return { ...options, videoBitrate: Math.round(Math.max(MIN_VIDEO_BITRATE, next)) };
 }
-
-/** Rough wait for the slow encoder, from two-pass timings in the browser. */
-export const bestQualitySeconds = (plan: VideoPlan, threads: boolean) =>
-  (plan.width * plan.height * plan.fps * plan.duration) / (threads ? 5_500_000 : 2_800_000);

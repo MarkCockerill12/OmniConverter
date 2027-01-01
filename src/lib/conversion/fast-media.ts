@@ -2,6 +2,7 @@ import type { EditOptions } from "@/lib/formats";
 import { needsLosslessVideo, pcmShapeFor } from "@/lib/compression";
 import { usesBestQuality, type MediaProbe } from "@/lib/video-plan";
 import { cssFilterFor, quarterTurns } from "./native";
+import { drawSubtitle } from "./subtitle-draw";
 
 /**
  * WebCodecs fast lane.
@@ -15,7 +16,7 @@ import { cssFilterFor, quarterTurns } from "./native";
 /** Containers mediabunny can write, mapped to their output-format class name. */
 const OUTPUT_FORMATS = ["mp4", "mov", "mkv", "webm", "mp3", "wav", "ogg", "flac", "m4a"] as const;
 /** Containers mediabunny can read. */
-const INPUT_FORMATS = ["mp4", "mov", "m4a", "mkv", "webm", "mp3", "wav", "ogg", "flac", "aac", "ts"];
+export const INPUT_FORMATS = ["mp4", "mov", "m4a", "mkv", "webm", "mp3", "wav", "ogg", "flac", "aac", "ts"];
 
 export function fastLaneSupports(sourceExt: string, targetExt: string, options: EditOptions = {}) {
   if (typeof window === "undefined") return false;
@@ -30,14 +31,14 @@ export function fastLaneSupports(sourceExt: string, targetExt: string, options: 
   if ((options.volume ?? 100) !== 100 || options.fadeIn || options.fadeOut || options.normalize) return false;
   // Hardware encoders have no lossless mode.
   if (needsLosslessVideo(targetExt, options) && !AUDIO_ONLY.has(targetExt)) return false;
-  // The slow, higher quality encoder only exists in FFmpeg.
+  // Those jobs belong to the software encoder.
   if (usesBestQuality(options, targetExt)) return false;
   // Mediabunny rotates before cropping, the other engines crop first.
   if (options.crop && options.rotate) return false;
   return true;
 }
 
-async function buildOutputFormat(target: string) {
+export async function buildOutputFormat(target: string) {
   const mb = await import("mediabunny");
   switch (target) {
     case "mp4":
@@ -64,14 +65,13 @@ async function buildOutputFormat(target: string) {
 
 const AUDIO_ONLY = new Set(["mp3", "wav", "ogg", "flac", "m4a"]);
 
-const OUTPUT_MIME: Record<string, string> = {
+export const OUTPUT_MIME: Record<string, string> = {
   mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", webm: "video/webm",
   mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac", m4a: "audio/mp4",
 };
 
 /**
- * Per-frame canvas pass: colour filters, mirroring and subtitle cues. FFmpeg.wasm's
- * core carries no libass, so burn-in happens here on a canvas instead.
+ * Per-frame canvas pass: colour filters, mirroring and subtitle cues.
  */
 function buildFrameProcessor(options: EditOptions) {
   let canvas: OffscreenCanvas | null = null;
@@ -93,41 +93,7 @@ function buildFrameProcessor(options: EditOptions) {
     ctx.drawImage(sample.toCanvasImageSource(), 0, 0, width, height);
     ctx.restore();
 
-    const cue = cues.find((c) => sample.timestamp >= c.start && sample.timestamp <= c.end);
-    if (cue) {
-      const fontSize = Math.max(14, Math.round(height * 0.055));
-      ctx.font = `700 ${fontSize}px system-ui, sans-serif`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      ctx.lineJoin = "round";
-      ctx.lineWidth = Math.max(2, fontSize * 0.18);
-      ctx.strokeStyle = "rgba(0,0,0,0.85)";
-      ctx.fillStyle = "#ffffff";
-
-      // Wrap to ~90% of the frame width.
-      const maxWidth = width * 0.9;
-      const lines: string[] = [];
-      for (const raw of cue.text.split("\n")) {
-        let line = "";
-        for (const word of raw.split(" ")) {
-          const candidate = line ? `${line} ${word}` : word;
-          if (ctx.measureText(candidate).width > maxWidth && line) {
-            lines.push(line);
-            line = word;
-          } else {
-            line = candidate;
-          }
-        }
-        if (line) lines.push(line);
-      }
-
-      let y = height - Math.round(height * 0.06);
-      for (const line of lines.reverse()) {
-        ctx.strokeText(line, width / 2, y);
-        ctx.fillText(line, width / 2, y);
-        y -= fontSize * 1.2;
-      }
-    }
+    drawSubtitle(ctx, cues, sample.timestamp, width, height);
     return canvas;
   };
 }

@@ -6,7 +6,7 @@ import { Upload, ChevronDown } from "lucide-react";
 import { useWorkers, getWorker } from "@/hooks/use-workers";
 import { useStore } from "@/lib/store";
 import { cn, downloadBlob, getExtension, is3DFile, stripExtension } from "@/lib/utils";
-import { getFileCategory, canConvert, type EditOptions } from "@/lib/formats";
+import { getFileCategory, canConvert, canConvertTo, type EditOptions } from "@/lib/formats";
 import { convertFile, type Engine } from "@/lib/conversion";
 import { FileQueue, type SelectedFile } from "@/components/converter/file-queue";
 import { ForgePanel } from "@/components/converter/forge-panel";
@@ -42,7 +42,8 @@ export default function Home() {
       if (jobs.length === 0) return;
       setSelectedFiles(jobs.map(job => ({
         file: job.file,
-        targetFormat: job.targetFormat,
+        // JPEG and JPG are one format; older saved queues may name either.
+        targetFormat: job.targetFormat === "JPEG" ? "JPG" : job.targetFormat,
         id: job.id,
         status: 'idle' as const,
         progress: 0,
@@ -71,7 +72,8 @@ export default function Home() {
     const category = getFileCategory(sf.file.name);
     const targetCategory = sf.targetFormat ? getFileCategory(`dummy.${sf.targetFormat}`) : "";
 
-    if (category === "Video" && targetCategory === "Image") return "video-to-image";
+    // A GIF made from a video is still a clip: it needs trimming, not a frame.
+    if (category === "Video" && targetCategory === "Image" && sf.targetFormat !== "GIF") return "video-to-image";
     if ((category === "Video" || category === "Audio") && targetCategory === "Audio") return "audio";
     if (category === "Image") return "image";
     if (category === "Video") return "video";
@@ -99,6 +101,15 @@ export default function Home() {
       }
       return updated;
     });
+  };
+
+  /** Files already set to this format keep their finished result. */
+  const setAllFormats = (format: string) => {
+    setSelectedFiles(prev => prev.map(f =>
+      f.targetFormat === format || !canConvertTo(f.file.name, format)
+        ? f
+        : { ...f, targetFormat: format, status: 'idle', result: undefined, error: undefined }
+    ));
   };
 
   const removeFile = (id: string) => {
@@ -247,6 +258,7 @@ export default function Home() {
               editorTypeFor={getEditorType}
               onSelect3D={setSelected3DId}
               onFormatChange={(id, format) => patchFile(id, { targetFormat: format, status: 'idle', result: undefined, error: undefined })}
+              onFormatChangeAll={setAllFormats}
               onEdit={setEditingFileId}
               onRemove={removeFile}
               onAddMore={() => fileInputRef.current?.click()}
@@ -298,6 +310,7 @@ export default function Home() {
           type={getEditorType(editingFile) as EditorType}
           targetFormat={editingFile.targetFormat}
           initialOptions={editingFile.editOptions}
+          decodeImage={(file) => runFfmpeg(`preview-${editingFile.id}`, { file, target: "png", options: {}, onProgress: () => {} })}
           onSave={(options: EditOptions, target?: string) =>
             patchFile(editingFile.id, {
               editOptions: options, status: 'idle', result: undefined, error: undefined,
@@ -310,7 +323,7 @@ export default function Home() {
       {/* 3D Forge Section */}
       <AnimatePresence>
         {has3D && (
-          <ForgePanel files={selectedFiles} selected3DId={selected3DId} onSelect3D={setSelected3DId} />
+          <ForgePanel files={selectedFiles} />
         )}
       </AnimatePresence>
     </main>

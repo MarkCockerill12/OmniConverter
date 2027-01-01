@@ -3,17 +3,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { motion } from "framer-motion";
-import {
-  ArrowRight, Box, CheckCircle2, CircleDashed, Download, Eye, EyeOff, Settings2,
-  Grid3x3, Focus, Layers2, Sparkles, Settings, Sun, Move3d, Rotate3d, Scale3d,
-  AlignHorizontalDistributeCenter, Undo2, Proportions, AlertTriangle, Crosshair,
-} from "lucide-react";
+import { AlertTriangle, ArrowRight, Box, CircleDashed, Crosshair, Eye, EyeOff, Settings2 } from "lucide-react";
 import { cn, is3DFile } from "@/lib/utils";
 import type { SceneNode, ThreeDViewerHandle } from "@/components/ui/three-viewer";
 import type { DisplayMode, SceneStats } from "@/lib/3d-materials";
 import type { GizmoMode, Projection } from "@/hooks/use-three-scene";
 import type { SelectedFile } from "@/components/converter/file-queue";
 import { AnimationBar, StatsBar, type AnimationClipInfo } from "@/components/converter/forge-hud";
+import { ForgeToolbar, VIEWPORT_THEMES } from "@/components/converter/forge-toolbar";
+import { MODEL_TARGETS } from "@/lib/formats";
 import { loadSetting, saveSetting } from "@/lib/storage";
 
 const ThreeDViewer = dynamic(() => import("@/components/ui/three-viewer"), {
@@ -26,40 +24,11 @@ const ThreeDViewer = dynamic(() => import("@/components/ui/three-viewer"), {
   )
 });
 
-const VIEWPORT_THEMES = [
-  { name: "Light", color: "#d1d5db" },
-  { name: "Dark Grey", color: "#1f2228" },
-  { name: "Dark Blue", color: "#0f172a" },
-  { name: "Black", color: "#000000" }
-];
-
-const DISPLAY_MODES: { id: DisplayMode; label: string }[] = [
-  { id: "shaded", label: "Shaded" },
-  { id: "wireframe", label: "Wire" },
-  { id: "normals", label: "Normals" },
-  { id: "uv", label: "UV" },
-];
-
-const GIZMO_MODES: { id: GizmoMode; label: string; Icon: typeof Move3d }[] = [
-  { id: "translate", label: "Move", Icon: Move3d },
-  { id: "rotate", label: "Rotate", Icon: Rotate3d },
-  { id: "scale", label: "Scale", Icon: Scale3d },
-];
-
-const TEXTURE_CAPS = [
-  { value: 0, label: "Original" },
-  { value: 2048, label: "2048" },
-  { value: 1024, label: "1024" },
-  { value: 512, label: "512" },
-];
-
 interface ForgePanelProps {
   files: SelectedFile[];
-  selected3DId: string | null;
-  onSelect3D: (id: string | null) => void;
 }
 
-export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps) {
+export function ForgePanel({ files }: ForgePanelProps) {
   const [sceneNodes, setSceneNodes] = useState<SceneNode[]>([]);
   const [hiddenNodes, setHiddenNodes] = useState<string[]>([]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -74,13 +43,13 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
   const [activeClip, setActiveClip] = useState<string | null>(null);
   const [animationTime, setAnimationTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
-  const [isExportOpen, setIsExportOpen] = useState(false);
   const [gizmoMode, setGizmoMode] = useState<GizmoMode>("translate");
   const [fitScale, setFitScale] = useState(true);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [compressExport, setCompressExport] = useState(false);
   const [maxTextureSize, setMaxTextureSize] = useState(0);
+  const [chosenFormat, setChosenFormat] = useState<string | null>(null);
   const viewerRef = useRef<ThreeDViewerHandle>(null);
   const sidebarRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -176,6 +145,7 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
         </div>
         <button
           onClick={() => toggleNodeVisibility(node.id)}
+          title={hiddenNodes.includes(node.id) ? "Show (includes it in the download)" : "Hide (leaves it out of the download)"}
           className="p-1.5 text-neutral-500 hover:text-white transition-colors shrink-0"
         >
           {hiddenNodes.includes(node.id) ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -185,11 +155,14 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
     </div>
   ));
 
+  // Follows the queue until a format is picked here. A ZIP can be set to a
+  // picture or archive format, which says nothing about its models.
+  const exportFormat = chosenFormat ?? modelFiles.find(sf => MODEL_TARGETS.includes(sf.targetFormat))?.targetFormat ?? "GLB";
+
   const exportModel = async () => {
-    const preferredFormat = modelFiles.find(sf => sf.targetFormat)?.targetFormat || 'glb';
     setExportError(null);
     try {
-      await viewerRef.current?.exportGLB(preferredFormat, undefined, {
+      await viewerRef.current?.exportGLB(exportFormat, undefined, {
         compress: compressExport,
         maxTextureSize: maxTextureSize || undefined,
       });
@@ -206,185 +179,22 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
         className="forge-container bg-[#1f2228] border border-white/10 rounded-[2.5rem] p-4 lg:p-6 shadow-3xl overflow-hidden"
         style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}
       >
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between mb-8 gap-6 px-4">
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 bg-purple-600 rounded-2xl flex items-center justify-center shadow-lg shadow-purple-900/30 ring-4 ring-purple-600/10 shrink-0">
-              <Box className="w-7 h-7 text-white" />
-            </div>
-            <div className="space-y-2">
-              <h2 className="text-3xl font-black italic tracking-tighter uppercase leading-none text-white">3D Forge Viewport</h2>
-              <div className="flex items-center gap-3 flex-wrap">
-                <div className="flex items-center gap-3 bg-neutral-900/80 px-4 py-2 rounded-xl border border-white/10 w-fit backdrop-blur-md shadow-2xl">
-                  <p className="text-[10px] text-neutral-400 font-bold uppercase tracking-widest mr-2">Atmosphere:</p>
-                  {VIEWPORT_THEMES.map((theme) => (
-                    <button
-                      key={theme.name}
-                      onClick={() => setViewportTheme(theme)}
-                      className={cn(
-                        "w-6 h-6 rounded-md border-2 transition-all relative group/theme",
-                        viewportTheme.name === theme.name ? "border-emerald-500 scale-110 shadow-[0_0_15px_rgba(16,185,129,0.3)]" : "border-white/20 hover:border-white/50"
-                      )}
-                      style={{ backgroundColor: theme.color }}
-                      title={theme.name}
-                    >
-                      {viewportTheme.name === theme.name && <CheckCircle2 className="w-3 h-3 text-white absolute -top-1.5 -right-1.5 bg-emerald-500 rounded-full shadow-lg" />}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-1 bg-neutral-900/80 px-2 py-2 rounded-xl border border-white/10 w-fit backdrop-blur-md shadow-2xl">
-                  {DISPLAY_MODES.map((mode) => (
-                    <button
-                      key={mode.id}
-                      onClick={() => setDisplayMode(mode.id)}
-                      title={`${mode.label} view`}
-                      className={cn(
-                        "px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all",
-                        displayMode === mode.id ? "bg-purple-600 text-white shadow-lg shadow-purple-900/40" : "text-neutral-500 hover:text-white hover:bg-white/5"
-                      )}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
-                  <div className="w-px h-5 bg-white/10 mx-1" />
-                  <button
-                    onClick={() => setProjection(projection === "perspective" ? "orthographic" : "perspective")}
-                    title={projection === "perspective" ? "Switch to orthographic" : "Switch to perspective"}
-                    className={cn(
-                      "p-1.5 rounded-lg transition-all",
-                      projection === "orthographic" ? "bg-purple-600 text-white" : "text-neutral-500 hover:text-white hover:bg-white/5"
-                    )}
-                  >
-                    <Grid3x3 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => { setUnlit(u => !u); setUnlitTouched(true); }}
-                    title={unlit ? "Use scene lighting" : "Unlit (show baked texture colours)"}
-                    className={cn(
-                      "p-1.5 rounded-lg transition-all",
-                      unlit ? "bg-purple-600 text-white" : "text-neutral-500 hover:text-white hover:bg-white/5"
-                    )}
-                  >
-                    <Sun className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => viewerRef.current?.frameCamera()}
-                    title="Frame all models"
-                    className="p-1.5 rounded-lg text-neutral-500 hover:text-white hover:bg-white/5 transition-all"
-                  >
-                    <Focus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1 bg-neutral-900/80 px-2 py-2 rounded-xl border border-white/10 w-fit backdrop-blur-md shadow-2xl">
-                  <p className="text-[9px] text-neutral-500 font-black uppercase tracking-widest px-1">Compose</p>
-                  {GIZMO_MODES.map(({ id, label, Icon }) => (
-                    <button
-                      key={id}
-                      onClick={() => setGizmoMode(id)}
-                      title={`${label} the selected model (click a model in the viewport to select it)`}
-                      className={cn(
-                        "p-1.5 rounded-lg transition-all",
-                        gizmoMode === id ? "bg-purple-600 text-white" : "text-neutral-500 hover:text-white hover:bg-white/5"
-                      )}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                    </button>
-                  ))}
-                  <div className="w-px h-5 bg-white/10 mx-1" />
-                  <button
-                    onClick={() => viewerRef.current?.arrange()}
-                    title="Row the visible models up side by side"
-                    className="p-1.5 rounded-lg text-neutral-500 hover:text-white hover:bg-white/5 transition-all"
-                  >
-                    <AlignHorizontalDistributeCenter className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => viewerRef.current?.resetTransforms(selectedModel ? "selected" : "all")}
-                    title={selectedModel ? "Reset the selected model's transform" : "Reset every model's transform"}
-                    className="p-1.5 rounded-lg text-neutral-500 hover:text-white hover:bg-white/5 transition-all"
-                  >
-                    <Undo2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => setFitScale(f => !f)}
-                    title={fitScale ? "Keep each model's authored scale" : "Normalise every model to the same size"}
-                    className={cn(
-                      "p-1.5 rounded-lg transition-all",
-                      fitScale ? "bg-purple-600 text-white" : "text-neutral-500 hover:text-white hover:bg-white/5"
-                    )}
-                  >
-                    <Proportions className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-          {active3DFiles.length > 0 && (
-            <div className="relative shrink-0 flex items-center gap-2">
-              <button
-                onClick={() => setIsExportOpen(!isExportOpen)}
-                title="Export options"
-                className={cn(
-                  "p-3 rounded-xl border transition-all shadow-lg",
-                  isExportOpen ? "bg-emerald-600 border-emerald-600 text-white" : "bg-white/5 border-white/10 text-neutral-400 hover:text-white"
-                )}
-              >
-                <Settings className="w-4 h-4" />
-              </button>
-              <button
-                onClick={exportModel}
-                className="flex items-center gap-3 px-8 py-3 bg-emerald-600 hover:bg-emerald-500 rounded-xl text-sm font-black uppercase tracking-widest transition-all shadow-xl shadow-emerald-900/40 active:scale-95 group"
-              >
-                <Download className="w-4 h-4 group-hover:animate-bounce" /> Export Master Model
-              </button>
-
-              {isExportOpen && (
-                <div className="absolute top-full right-0 mt-3 w-72 bg-[#1f2228]/95 backdrop-blur-2xl border border-white/10 rounded-2xl shadow-2xl p-5 z-50 space-y-5">
-                  <div className="flex items-center gap-2 text-emerald-500">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <p className="text-[10px] font-black uppercase tracking-widest">Export Optimisation</p>
-                  </div>
-                  <label className="flex items-center gap-3 cursor-pointer group">
-                    <input
-                      type="checkbox"
-                      className="w-4 h-4 accent-emerald-500"
-                      checked={compressExport}
-                      onChange={(e) => setCompressExport(e.target.checked)}
-                    />
-                    <span className="text-[10px] font-black uppercase tracking-widest text-neutral-400 group-hover:text-white transition-colors">
-                      Compress geometry (Meshopt)
-                    </span>
-                  </label>
-                  <div className="space-y-2">
-                    <p className="text-[10px] font-black uppercase tracking-widest text-neutral-500 flex items-center gap-2">
-                      <Layers2 className="w-3 h-3" /> Max texture size
-                    </p>
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {TEXTURE_CAPS.map((cap) => (
-                        <button
-                          key={cap.value}
-                          onClick={() => setMaxTextureSize(cap.value)}
-                          className={cn(
-                            "py-2 rounded-lg text-[9px] font-black uppercase tracking-widest border transition-all",
-                            maxTextureSize === cap.value
-                              ? "bg-emerald-600 border-emerald-600 text-white"
-                              : "bg-black/40 border-white/10 text-neutral-500 hover:border-white/20"
-                          )}
-                        >
-                          {cap.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <p className="text-[9px] text-neutral-500 font-medium italic">
-                    Applies to GLB exports. Meshopt-compressed files reopen here and in any glTF viewer that supports EXT_meshopt_compression.
-                  </p>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <ForgeToolbar
+          theme={viewportTheme} onTheme={setViewportTheme}
+          displayMode={displayMode} onDisplayMode={setDisplayMode}
+          projection={projection} onProjection={setProjection}
+          unlit={unlit} onUnlit={(on) => { setUnlit(on); setUnlitTouched(true); }}
+          gizmoMode={gizmoMode} onGizmoMode={setGizmoMode}
+          fitScale={fitScale} onFitScale={setFitScale}
+          hasSelection={!!selectedModel}
+          onFrame={() => viewerRef.current?.frameCamera()}
+          onArrange={() => viewerRef.current?.arrange()}
+          onReset={() => viewerRef.current?.resetTransforms(selectedModel ? "selected" : "all")}
+          format={exportFormat} onFormat={setChosenFormat}
+          compress={compressExport} onCompress={setCompressExport}
+          maxTextureSize={maxTextureSize} onMaxTextureSize={setMaxTextureSize}
+          onDownload={exportModel}
+        />
 
         <div className="flex bg-black/40 rounded-[1.5rem] border border-white/5 overflow-hidden h-[550px] relative">
           {/* Node Tree Sidebar - Using CSS Variable for zero-lag resize */}
@@ -399,7 +209,7 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
             <div className="flex items-center justify-between p-4 bg-white/2 border-b border-white/5 shrink-0 whitespace-nowrap">
               <div className="flex items-center gap-2">
                 <Settings2 className="w-3.5 h-3.5 text-purple-400" />
-                <h3 className="text-[11px] font-black uppercase tracking-[0.15em] text-neutral-200">Node Inspector</h3>
+                <h3 className="text-[11px] font-black uppercase tracking-[0.15em] text-neutral-200">Parts</h3>
               </div>
             </div>
             <div className="flex-1 overflow-y-auto custom-scrollbar p-3" style={{ width: 'var(--sidebar-width)' }}>
@@ -442,34 +252,15 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
               </div>
             )}
 
-            <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="absolute top-4 left-4 z-40 bg-[#1f2228]/95 backdrop-blur-xl border border-white/10 p-3 rounded-xl text-neutral-400 hover:text-white transition-all shadow-2xl pointer-events-auto active:scale-95">
+            <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} title={isSidebarOpen ? "Hide the parts list" : "Show the parts list"} className="absolute top-4 left-4 z-40 bg-[#1f2228]/95 backdrop-blur-xl border border-white/10 p-3 rounded-xl text-neutral-400 hover:text-white transition-all shadow-2xl pointer-events-auto active:scale-95">
               <motion.div animate={{ rotate: isSidebarOpen ? 180 : 0 }}><ArrowRight className="w-4 h-4" /></motion.div>
             </button>
-
-            {/* Model Catalog Selection Bar */}
-            <div className="absolute top-4 left-20 right-4 z-40 flex items-center gap-2 overflow-x-auto no-scrollbar pointer-events-none">
-              {modelFiles.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => onSelect3D(selected3DId === m.id ? null : m.id)}
-                  className={cn(
-                    "px-4 py-2 rounded-xl border backdrop-blur-md transition-all pointer-events-auto shrink-0 flex items-center gap-2",
-                    selected3DId === m.id
-                      ? "bg-[#e11d48] border-[#e11d48] text-white shadow-lg shadow-[#e11d48]/20"
-                      : "bg-[#1f2228]/80 border-white/10 text-neutral-400 hover:bg-[#1f2228] hover:text-white"
-                  )}
-                >
-                  <Box className="w-3.5 h-3.5" />
-                  <span className="text-[10px] font-black uppercase tracking-widest truncate max-w-[120px]">{m.file.name}</span>
-                </button>
-              ))}
-            </div>
 
             {selectedModel && (
               <div className="absolute bottom-24 left-8 z-30 flex items-center gap-2 px-4 py-2 rounded-xl bg-purple-600/90 backdrop-blur-xl border border-white/10 shadow-2xl pointer-events-none">
                 <Crosshair className="w-3.5 h-3.5 text-white" />
                 <span className="text-[10px] font-black uppercase tracking-widest text-white truncate max-w-[240px]">{selectedModel}</span>
-                <span className="text-[9px] font-bold uppercase tracking-widest text-white/60">{gizmoMode} · Esc to drop</span>
+                <span className="text-[9px] font-bold uppercase tracking-widest text-white/60">{gizmoMode === "translate" ? "Move" : gizmoMode} · Esc to deselect</span>
               </div>
             )}
 
@@ -494,7 +285,6 @@ export function ForgePanel({ files, selected3DId, onSelect3D }: ForgePanelProps)
               fileCount={active3DFiles.length}
               nodeCount={sceneNodes[0]?.count || 0}
               stats={stats}
-              environment={viewportTheme.name}
             />
           </div>
         </div>

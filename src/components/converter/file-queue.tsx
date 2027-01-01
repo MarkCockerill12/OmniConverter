@@ -1,13 +1,14 @@
 "use client";
 
+import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
-  FileVideo, Box, X, Zap, ArrowRight, CircleDashed, CheckCircle2, Plus, AlertCircle, FileQuestion, Pencil,
+  FileVideo, FileImage, FileAudio, FileText, Box, X, Zap, ArrowRight, CircleDashed, CheckCircle2, Plus, AlertCircle, FileQuestion, Pencil,
   Download, FileArchive,
 } from "lucide-react";
 import { cn, is3DFile } from "@/lib/utils";
 import { FormatDropdown, StatusBadge } from "@/components/converter/format-selector";
-import { canConvert, getFileCategory, type EditOptions } from "@/lib/formats";
+import { canConvert, canConvertTo, combinedTargets, getFileCategory, type Category, type EditOptions } from "@/lib/formats";
 import { ArchiveInspector } from "@/components/converter/archive-inspector";
 import type { Engine } from "@/lib/conversion";
 
@@ -24,9 +25,14 @@ export interface SelectedFile {
 }
 
 /** How each engine is labelled in the queue. */
+const TYPE_ICONS: Partial<Record<Category, typeof FileVideo>> = {
+  Image: FileImage, Audio: FileAudio, Document: FileText, Archive: FileArchive,
+};
+
 const ENGINE_LABELS: Record<Engine, string> = {
   native: "Instant",
   webcodecs: "GPU",
+  x264: "CPU",
   ffmpeg: "WASM",
   three: "3D",
   document: "DOC",
@@ -42,6 +48,8 @@ interface FileQueueProps {
   editorTypeFor: (file: SelectedFile) => string | null;
   onSelect3D: (id: string) => void;
   onFormatChange: (id: string, format: string) => void;
+  /** Applies a format to every file that can be converted to it. */
+  onFormatChangeAll: (format: string) => void;
   onEdit: (id: string) => void;
   onRemove: (id: string) => void;
   onAddMore: () => void;
@@ -71,6 +79,7 @@ export function FileQueue({
   editorTypeFor,
   onSelect3D,
   onFormatChange,
+  onFormatChangeAll,
   onEdit,
   onRemove,
   onAddMore,
@@ -78,11 +87,33 @@ export function FileQueue({
   onDownload,
   onDownloadAll,
 }: FileQueueProps) {
+  const sharedTargets = useMemo(() => combinedTargets(files.map((sf) => sf.file.name)), [files]);
+  const [lastSetAll, setLastSetAll] = useState("");
+  // Said only while the choice is still in use, so it never describes an old one.
+  const leftOut = files.some((sf) => sf.targetFormat === lastSetAll)
+    ? files.filter((sf) => !canConvertTo(sf.file.name, lastSetAll)).length
+    : 0;
+
   return (
     <div className="p-6" data-omni="queue">
+      {files.length > 1 && Object.keys(sharedTargets).length > 0 && (
+        <div className="flex items-center justify-end gap-4 mb-4" data-omni="set-all">
+          <p role="status" className="text-xs font-medium text-neutral-400">
+            {lastSetAll && leftOut > 0 && `${leftOut} ${leftOut === 1 ? "file" : "files"} can't be converted to ${lastSetAll}`}
+          </p>
+          <FormatDropdown
+            value=""
+            label="Set all to…"
+            targets={sharedTargets}
+            disabled={isConverting}
+            onChange={(format) => { setLastSetAll(format); onFormatChangeAll(format); }}
+          />
+        </div>
+      )}
       <div className="space-y-3 mb-8">
         {files.map((sf) => {
           const supported = canConvert(sf.file.name);
+          const TypeIcon = TYPE_ICONS[getFileCategory(sf.file.name)] ?? FileVideo;
           const isArchive = getFileCategory(sf.file.name) === "Archive" && supported;
           return (
             <div key={sf.id}>
@@ -102,7 +133,7 @@ export function FileQueue({
                   ) : is3DFile(sf.file.name) ? (
                     <Box className="w-5 h-5 text-purple-400" />
                   ) : (
-                    <FileVideo className="w-5 h-5 text-blue-400" />
+                    <TypeIcon className="w-5 h-5 text-blue-400" />
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
@@ -173,7 +204,7 @@ export function FileQueue({
                       <Download className="w-5 h-5" />
                     </button>
                   )}
-                  <button className="p-2 hover:bg-white/5 rounded-lg transition-colors text-neutral-500 hover:text-[#e11d48]" onClick={() => onRemove(sf.id)}><X className="w-5 h-5" /></button>
+                  <button title="Remove from list" className="p-2 hover:bg-white/5 rounded-lg transition-colors text-neutral-500 hover:text-[#e11d48]" onClick={() => onRemove(sf.id)}><X className="w-5 h-5" /></button>
                 </div>
               </div>
             </motion.div>

@@ -3,21 +3,26 @@
 import { useState, useRef, useMemo, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Search, ChevronDown, CheckCircle2, CircleDashed } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, getExtension } from "@/lib/utils";
 import { allowedTargets, type Category } from "@/lib/formats";
 
 export function FormatDropdown({
   value,
   onChange,
   sourceFileName = "",
+  targets: givenTargets,
+  disabled,
   label = "Select Format"
 }: {
   value: string;
   onChange: (val: string) => void;
   sourceFileName?: string;
+  /** Formats to offer, instead of the ones `sourceFileName` allows. */
+  targets?: Partial<Record<Category, string[]>>;
+  disabled?: boolean;
   label?: string;
 }) {
-  const targets = useMemo(() => allowedTargets(sourceFileName), [sourceFileName]);
+  const targets = useMemo(() => givenTargets ?? allowedTargets(sourceFileName), [givenTargets, sourceFileName]);
   const categories = useMemo(() => Object.keys(targets) as Category[], [targets]);
 
   const [isOpen, setIsOpen] = useState(false);
@@ -50,8 +55,9 @@ export function FormatDropdown({
     <div className="relative" ref={dropdownRef}>
       <button
         onClick={() => setIsOpen(!isOpen)}
+        disabled={disabled}
         className={cn(
-          "flex items-center gap-2 px-4 py-2 bg-[#e11d48] hover:bg-[#be123c] text-white rounded-md font-bold transition-all h-10 min-w-[120px] shadow-lg shadow-[#e11d48]/10",
+          "flex items-center gap-2 px-4 py-2 bg-[#e11d48] hover:bg-[#be123c] text-white rounded-md font-bold transition-all h-10 min-w-[120px] shadow-lg shadow-[#e11d48]/10 disabled:opacity-50",
           !value && "bg-[#374151] hover:bg-[#4b5563] shadow-none"
         )}
       >
@@ -119,6 +125,9 @@ export function FormatDropdown({
                   <p className="col-span-3 text-center py-8 text-neutral-400 text-xs">No formats found</p>
                 )}
               </div>
+              {activeCategory === "Image" && getExtension(sourceFileName) === "zip" && (
+                <p className="mt-3 text-xs text-neutral-500">Converts the images inside and gives you a new ZIP.</p>
+              )}
             </div>
           </motion.div>
         )}

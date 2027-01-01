@@ -4,8 +4,8 @@ import { useEffect, useState } from "react";
 import { Check, Ruler, Sparkles, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PRESETS, type Category, type EditOptions, type Preset } from "@/lib/formats";
-import { bestQualitySeconds, planVideo, usesBestQuality, type MediaProbe, type VideoPlan } from "@/lib/video-plan";
-import { canUseThreads } from "@/lib/ffmpeg-threads";
+import { planVideo, usesBestQuality, wantsBestQuality, type MediaProbe, type VideoPlan } from "@/lib/video-plan";
+import { encodeSeconds, knownSpeed, measureSpeed } from "@/lib/encode-speed";
 import { EditorSection, HINT_CLASS, Slider, Toggle } from "./editor-parts";
 
 type Patch = (next: Partial<EditOptions>) => void;
@@ -66,15 +66,33 @@ function formatBytes(bytes: number) {
   return mb >= 0.1 ? `${mb.toFixed(mb >= 100 ? 0 : 1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-function formatWait(seconds: number) {
-  return seconds < 40 ? "under a minute" : seconds < 90 ? "about a minute" : `about ${Math.round(seconds / 60)} minutes`;
+/** This computer's encoding speed, measured the first time it is needed. */
+function useEncodeSpeed(enabled: boolean) {
+  const [speed, setSpeed] = useState<number>();
+  useEffect(() => {
+    if (!enabled) return;
+    let stale = false;
+    setSpeed(knownSpeed());
+    measureSpeed().then((value) => { if (!stale) setSpeed(value); }).catch(() => { /* no estimate, conversion is unaffected */ });
+    return () => { stale = true; };
+  }, [enabled]);
+  return speed;
 }
 
-/** Size limit plus the slow, higher quality encoder. */
+function formatWait(seconds: number) {
+  if (seconds < 55) return `about ${Math.max(5, Math.ceil(seconds / 5) * 5)} seconds`;
+  const minutes = Math.round(seconds / 30) / 2;
+  return minutes <= 1 ? "about a minute" : `about ${minutes < 5 ? minutes : Math.round(minutes)} minutes`;
+}
+
+/** Size limit plus the higher quality encoder. */
 export function OutputSizeSection({ options, patch, targetFormat, plan }: {
   options: EditOptions; patch: Patch; targetFormat: string; plan: VideoPlan | null;
 }) {
   const canImprove = usesBestQuality({ ...options, bestQuality: true }, targetFormat);
+  const enabled = canImprove && wantsBestQuality(options);
+  const speed = useEncodeSpeed(enabled && plan?.mode === "encode");
+  const wait = !enabled || !plan ? "" : speed ? ` Takes ${formatWait(encodeSeconds(plan, speed))} on this computer.` : " Measuring how fast this computer is...";
   return (
     <EditorSection title="Output Size" icon={<Ruler className="w-4 h-4" />}>
       <div className="space-y-5">
@@ -85,14 +103,16 @@ export function OutputSizeSection({ options, patch, targetFormat, plan }: {
           // A size limit and a compression level would fight over the bitrate.
           onChange={(value) => patch(value ? { targetSizeMB: value, videoBitrate: undefined, compression: undefined } : { targetSizeMB: undefined })}
         />
-        <p className={HINT_CLASS}>Resolution and bitrate are picked to look their best under this size.</p>
+        <p className={HINT_CLASS}>
+          {options.fixedResolution ? "Stays at up to 1080p and uses the whole size for quality." : "Resolution and bitrate are picked to look their best under this size."}
+        </p>
         {canImprove && (
           <div className="space-y-2">
-            <Toggle label="Best quality (slow)" checked={!!options.bestQuality} onChange={(on) => patch({ bestQuality: on || undefined })} />
+            <Toggle label="Best quality" checked={wantsBestQuality(options)} onChange={(on) => patch({ bestQuality: on === !!options.targetSizeMB ? undefined : on })} />
             <p className={HINT_CLASS} data-omni="best-quality-hint">
               {plan?.mode === "copy"
                 ? "Not needed: this video already fits."
-                : `A cleaner picture at the same size.${plan ? ` Takes ${formatWait(bestQualitySeconds(plan, canUseThreads()))} for this video.` : " Best for short videos."}`}
+                : `A cleaner picture at the same size.${wait}`}
             </p>
           </div>
         )}
@@ -125,7 +145,7 @@ export function EditorFooter({ options, targetFormat, probe, preset, onClose, on
               ? `Saves as ${targetFormat.toUpperCase()}`
               : plan.mode === "copy"
                 ? "Already fits, so the video is kept at full quality."
-                : `${targetFormat.toUpperCase()}, ${plan.width}x${plan.height}, ${Math.round(plan.fps)} fps, ${(plan.videoBitrate / 1_000_000).toFixed(plan.videoBitrate < 1_000_000 ? 2 : 1)} Mbps`}
+                : `${targetFormat.toUpperCase()}, ${plan.options.sizeTrial ? "sharpest resolution for this video" : `${plan.width}x${plan.height}`}, ${Math.round(plan.fps)} fps, ${(plan.videoBitrate / 1_000_000).toFixed(plan.videoBitrate < 1_000_000 ? 2 : 1)} Mbps`}
           </p>
           {plan && (!plan.fits || plan.tight) && (
             <p data-omni="quality-warning" className="text-[10px] font-bold text-amber-400">

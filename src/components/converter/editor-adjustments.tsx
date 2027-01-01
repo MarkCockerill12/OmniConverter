@@ -1,10 +1,13 @@
 "use client";
 
 import { Archive, FlipHorizontal2, FlipVertical2, Minimize2, RotateCcw, RotateCw, SlidersHorizontal, Waves } from "lucide-react";
-import { getFileCategory, type CompressionLevel, type EditOptions } from "@/lib/formats";
-import { COMPRESSION_LEVELS, describeCompression } from "@/lib/compression";
+import { getFileCategory, IMAGE_TARGETS, type CompressionLevel, type EditOptions } from "@/lib/formats";
+import { audioBitrateFor, COMPRESSION_LEVELS, DEFAULT_IMAGE_QUALITY, describeCompression, imageQualityFor, isLossyImage } from "@/lib/compression";
 import { NO_RATE_CONTROL } from "@/lib/presets";
-import { Choice, EditorSection, GhostButton, HINT_CLASS, Slider, TimeField, Toggle } from "./editor-parts";
+import { Choice, EditorSection, GhostButton, HINT_CLASS, LABEL_CLASS, Slider, TimeField, Toggle } from "./editor-parts";
+
+const LOSSY_AUDIO = /^(mp3|ogg|m4a)$/i;
+const BITRATES = ["128k", "192k", "256k", "320k"].map((id) => ({ id, label: id.replace("k", "") }));
 
 type Patch = (next: Partial<EditOptions>) => void;
 
@@ -23,7 +26,7 @@ export function CompressionSection({ options, patch, fileName, targetFormat }: S
     <EditorSection title="Compression" icon={<Minimize2 className="w-4 h-4" />}>
       <div className="space-y-3">
         {/* "Off" on its own row, the four levels as a 2x2 block: fits the narrowest rail. */}
-        <Choice columns={1} value={options.compression || byRate ? undefined : "off"} options={[{ id: "off", label: "Off" }]} onChange={() => patch(NO_RATE_CONTROL)} />
+        <Choice columns={1} value={options.compression || byRate || (options.quality && isLossyImage(target)) || (options.audioBitrate && LOSSY_AUDIO.test(target)) ? undefined : "off"} options={[{ id: "off", label: "Off" }]} onChange={() => patch({ ...NO_RATE_CONTROL, quality: undefined, ...(LOSSY_AUDIO.test(target) ? { audioBitrate: undefined } : {}) })} />
         <Choice<CompressionLevel>
           columns={2}
           value={options.compression}
@@ -34,6 +37,24 @@ export function CompressionSection({ options, patch, fileName, targetFormat }: S
         <p className={HINT_CLASS} data-omni="compression-hint">{!byRate
           ? describeCompression(category, target, options.compression)
           : options.targetSizeMB ? `Set by the ${options.targetSizeMB} MB size limit.` : "Set by the preset's bitrate."}</p>
+        {isLossyImage(target) && (
+          <Slider
+            label="Quality" min={20} max={100}
+            value={options.quality ?? (options.compression ? imageQualityFor(target, options.compression) : undefined) ?? DEFAULT_IMAGE_QUALITY}
+            // An exact quality replaces the level it came from.
+            onChange={(quality) => patch({ quality, compression: undefined })}
+          />
+        )}
+        {LOSSY_AUDIO.test(target) && (
+          <div className="space-y-2">
+            <p className={LABEL_CLASS}>Exact bitrate (kbps)</p>
+            <Choice
+              columns={4} value={options.audioBitrate ?? (options.compression ? audioBitrateFor(options.compression) : undefined)}
+              options={BITRATES}
+              onChange={(audioBitrate) => patch({ audioBitrate: audioBitrate === options.audioBitrate ? undefined : audioBitrate, compression: undefined })}
+            />
+          </div>
+        )}
       </div>
     </EditorSection>
   );
@@ -48,12 +69,17 @@ const PACK_LEVELS = [
 
 export function PackLevelSection({ options, patch, targetFormat }: SectionProps & { targetFormat: string }) {
   const isTar = targetFormat.toUpperCase() === "TAR";
+  const convertsImages = IMAGE_TARGETS.includes(targetFormat.toUpperCase());
   return (
     <EditorSection title="Pack Level" icon={<Archive className="w-4 h-4" />}>
       <div className="space-y-3">
         <Choice columns={4} value={isTar ? undefined : options.archiveLevel ?? 6} options={PACK_LEVELS} onChange={(archiveLevel) => patch({ archiveLevel })} />
         <p className={HINT_CLASS}>
-          {isTar ? "TAR only bundles files; choose ZIP or GZ to compress them." : "Always lossless: every file unpacks byte for byte."}
+          {isTar
+            ? "TAR only bundles files; choose ZIP or GZ to compress them."
+            : convertsImages
+              ? "How tightly the new ZIP is packed. It does not affect image quality."
+              : "Always lossless: every file unpacks byte for byte."}
         </p>
       </div>
     </EditorSection>
@@ -69,10 +95,10 @@ export function AdjustSection({ options, patch }: SectionProps) {
     <EditorSection title="Adjust" icon={<SlidersHorizontal className="w-4 h-4" />}>
       <div className="space-y-5">
         <div className="grid grid-cols-4 gap-2">
-          <GhostButton title="Rotate left" onClick={() => turn(-90)}><RotateCcw className="w-4 h-4" /></GhostButton>
-          <GhostButton title="Rotate right" onClick={() => turn(90)}><RotateCw className="w-4 h-4" /></GhostButton>
-          <GhostButton title="Flip horizontally" active={!!options.flipH} onClick={() => patch({ flipH: !options.flipH || undefined })}><FlipHorizontal2 className="w-4 h-4" /></GhostButton>
-          <GhostButton title="Flip vertically" active={!!options.flipV} onClick={() => patch({ flipV: !options.flipV || undefined })}><FlipVertical2 className="w-4 h-4" /></GhostButton>
+          <GhostButton stacked title="Rotate left" onClick={() => turn(-90)}><RotateCcw className="w-4 h-4" /> Left</GhostButton>
+          <GhostButton stacked title="Rotate right" onClick={() => turn(90)}><RotateCw className="w-4 h-4" /> Right</GhostButton>
+          <GhostButton stacked title="Flip horizontally" active={!!options.flipH} onClick={() => patch({ flipH: !options.flipH || undefined })}><FlipHorizontal2 className="w-4 h-4" /> Mirror</GhostButton>
+          <GhostButton stacked title="Flip vertically" active={!!options.flipV} onClick={() => patch({ flipV: !options.flipV || undefined })}><FlipVertical2 className="w-4 h-4" /> Flip</GhostButton>
         </div>
         <Slider label="Brightness" min={0} max={200} suffix="%" value={options.brightness ?? 100} onChange={(brightness) => patch({ brightness })} />
         <Slider label="Contrast" min={0} max={200} suffix="%" value={options.contrast ?? 100} onChange={(contrast) => patch({ contrast })} />

@@ -3,6 +3,8 @@
 import type { FFmpeg } from '@ffmpeg/ffmpeg';
 import { canUseThreads } from '@/lib/ffmpeg-threads';
 import { buildArgs, H264_TARGET, usesTwoPasses, videoFilters, withThreads, type TranscodeOptions } from './ffmpeg-args';
+import { colorFilters, parseSourceColor, type SourceColor } from './ffmpeg-color';
+import { encodeToSize } from './ffmpeg-size';
 import { acquireCore, releaseCore, type CoreKind } from './ffmpeg-core';
 
 /**
@@ -25,6 +27,8 @@ const isLowRam = (((navigator as any).deviceMemory as number) || 8) < 4;
 
 /** Silence this long means the threads have deadlocked; a working core reports constantly. */
 const STALL_MS = 45_000;
+/** Fresh starts a job gets after its core crashes. */
+const CRASH_RETRIES = 3;
 /** The threaded core holds 1 GB, so it is let go when no job needs it. */
 const IDLE_RELEASE_MS = 60_000;
 
@@ -91,13 +95,21 @@ async function encodeTwoPass(instance: FFmpeg, args: string[], outputName: strin
   }
 }
 
+/** Opens the file without converting it; FFmpeg logs the layout, then exits for want of an output. */
+async function readSourceColor(instance: FFmpeg, inputName: string) {
+  await instance.exec(['-hide_banner', '-i', inputName]);
+  const source = parseSourceColor(logTail);
+  logTail = [];
+  return source;
+}
+
 /**
  * GIF encoding in two passes: an optimised 256-colour palette is generated
  * first, then applied with dithering. Single-pass GIF output is visibly worse.
  */
-async function encodeGif(instance: FFmpeg, inputName: string, outputName: string, options: TranscodeOptions) {
+async function encodeGif(instance: FFmpeg, inputName: string, outputName: string, options: TranscodeOptions, source?: SourceColor) {
   const fps = options.fps ?? 15;
-  const chain = [...videoFilters(options, 'gif'), `fps=${fps}`].join(',');
+  const chain = [...videoFilters(options, 'gif', source), `fps=${fps}`].join(',');
   const paletteName = `${outputName}.palette.png`;
 
   const seek: string[] = [];
@@ -120,10 +132,10 @@ async function encodeGif(instance: FFmpeg, inputName: string, outputName: string
 interface Job { file: File; targetFormat: string; fileId: string; options?: TranscodeOptions }
 
 /** Runs one job on the given core and returns the finished file's bytes. */
-async function encodeOn(kind: CoreKind, { file, targetFormat, fileId, options = {} }: Job) {
+async function encodeOn(kind: CoreKind, { file, targetFormat, fileId, options = {} }: Job, attempt = 0) {
   const target = targetFormat.toLowerCase();
   const inputName = `in_${fileId}.${file.name.split('.').pop() || 'bin'}`;
-  const outputName = `out_${fileId}.${target}`;
+  const outputName = `out_${fileId}${'_'.repeat(attempt * 7)}.${target}`;
   const instance = await acquireCore(kind, coreEvents);
   activeFileId = fileId;
   logTail = [];
@@ -131,11 +143,25 @@ async function encodeOn(kind: CoreKind, { file, targetFormat, fileId, options = 
 
   try {
     await instance.writeFile(inputName, new Uint8Array(await file.arrayBuffer()));
+    const sized = !!options.targetSizeMB && usesTwoPasses(target, options);
+    const source = sized || colorFilters(options).length > 0 ? await readSourceColor(instance, inputName) : undefined;
     if (target === 'gif') {
       self.postMessage({ type: 'LOG', message: 'FFmpeg: GIF palette pass' });
-      await encodeGif(instance, inputName, outputName, options);
+      await encodeGif(instance, inputName, outputName, options, source);
+    } else if (sized) {
+      return await encodeToSize({
+        instance, threaded: kind === 'threaded', inputName, inputBytes: file.size, outputName, targetFormat, options, source,
+        span: (from, to) => { progressSpan = { from, to }; },
+        run: (args) => { logTail = []; return run(instance, args); },
+        log: () => logTail,
+        note: (message) => self.postMessage({ type: 'LOG', message }),
+      }, (args) => {
+        const ready = kind === 'threaded' ? withThreads(args) : args;
+        self.postMessage({ type: 'LOG', message: `FFmpeg (${kind}): ffmpeg ${ready.join(' ')}` });
+        return ready;
+      });
     } else {
-      const plain = buildArgs(inputName, outputName, targetFormat, options);
+      const plain = buildArgs(inputName, outputName, targetFormat, options, source);
       const args = kind === 'threaded' ? withThreads(plain) : plain;
       self.postMessage({ type: 'LOG', message: `FFmpeg (${kind}): ffmpeg ${args.join(' ')}` });
       if (usesTwoPasses(target, options)) await encodeTwoPass(instance, args, outputName, kind);
@@ -147,6 +173,26 @@ async function encodeOn(kind: CoreKind, { file, targetFormat, fileId, options = 
     // Free the virtual FS so long queues cannot exhaust WASM memory.
     for (const name of [inputName, outputName]) {
       try { await instance.deleteFile(name); } catch { /* never written, or the core is gone */ }
+    }
+  }
+}
+
+/**
+ * Runs a job on the single-threaded core. Its VP9 encoder reads outside its
+ * memory now and then, depending on where things happen to be allocated. That
+ * ruins the core for later jobs too, so it is replaced, and the job tried again
+ * with a longer file name to move the allocations.
+ */
+async function encodeSingle(job: Job) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await encodeOn('single', job, attempt);
+    } catch (error) {
+      const reason = String(error);
+      if (!/RuntimeError|out of bounds/.test(reason)) throw error;
+      await releaseCore('single');
+      if (attempt >= CRASH_RETRIES || !/out of bounds/.test(reason)) throw error;
+      self.postMessage({ type: 'LOG', message: `FFmpeg: restarting after a crash (${reason})` });
     }
   }
 }
@@ -184,7 +230,7 @@ async function transcode(job: Job) {
   const target = targetFormat.toLowerCase();
   try {
     const threaded = threadsWork && H264_TARGET.test(target) ? await encodeThreaded(job) : null;
-    const data = threaded ?? (await encodeOn('single', job));
+    const data = threaded ?? (await encodeSingle(job));
     const blob = new Blob([data as any], { type: MIME_TYPES[target] || 'application/octet-stream' });
 
     self.postMessage({
