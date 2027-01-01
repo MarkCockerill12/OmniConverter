@@ -4,7 +4,8 @@ import { modelPlanFor, resolveCompression } from "@/lib/compression";
 import { isVideoTarget, planBlind, planVideo, retarget, sizeLimit, usesBestQuality } from "@/lib/video-plan";
 import { CANVAS_MIME } from "./native";
 import { fastLaneSupports } from "./fast-media";
-import { x264Supports } from "./x264-encode";
+import { bestEncodeSupports } from "./best-encode";
+import { codecFor } from "./encode-types";
 
 /**
  * Conversion router.
@@ -12,10 +13,10 @@ import { x264Supports } from "./x264-encode";
  * Every job is dispatched to the cheapest engine that can produce the result:
  * canvas/WebAudio first, then the WebCodecs fast lane, then the headless
  * Three.js pipeline, and finally FFmpeg.wasm as the universal fallback. Video
- * with a size limit goes to x264 on every core instead, for its quality.
+ * with a size limit goes to x264 or VP9 on every core instead, for its quality.
  */
 
-export type Engine = "native" | "webcodecs" | "x264" | "ffmpeg" | "three" | "document" | "archive";
+export type Engine = "native" | "webcodecs" | "x264" | "vp9" | "ffmpeg" | "three" | "document" | "archive";
 
 export interface FfmpegBridge {
   (payload: { file: File; target: string; options: EditOptions; onProgress: (percent: number) => void }): Promise<Blob>;
@@ -217,14 +218,18 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   // 6. Audio and video: WebCodecs where possible, FFmpeg otherwise.
   const encode = async (settings: EditOptions): Promise<{ blob: Blob; engine: Engine }> => {
     const isMedia = category === "Video" || category === "Audio";
-    if (category === "Video" && usesBestQuality(settings, target) && x264Supports(ext, target, settings)) {
+    if (category === "Video" && usesBestQuality(settings, target) && bestEncodeSupports(ext, target, settings)) {
+      const engine = codecFor(target);
       try {
-        report("x264");
-        const { encodeX264 } = await import("./x264-encode");
-        const audio = (sound: EditOptions) => ffmpeg({ file, target: "m4a", options: sound, onProgress: () => undefined });
-        return { blob: await encodeX264({ file, target, options: settings, audio, onProgress }), engine: "x264" };
+        report(engine);
+        const { encodeBest } = await import("./best-encode");
+        const audio = (sound: EditOptions) => ffmpeg({ file, target: engine === "vp9" ? "ogg" : "m4a", options: sound, onProgress: () => undefined });
+        return { blob: await encodeBest({ file, target, options: settings, audio, onProgress }), engine };
       } catch (err) {
-        console.warn("[Convert] x264 unavailable, falling back to FFmpeg:", err);
+        console.warn(`[Convert] ${engine} unavailable, falling back:`, err);
+        // FFmpeg takes hours over VP9, so the browser's own encoder comes first there.
+        const quick = { ...settings, bestQuality: false };
+        if (engine === "vp9" && fastLaneSupports(ext, target, quick)) return encode(quick);
       }
     }
     if (isMedia && fastLaneSupports(ext, target, settings)) {
@@ -276,7 +281,7 @@ export async function convertFile(request: ConvertRequest): Promise<ConvertResul
   let settings = options;
   let produced = best.blob.size;
   // The software encoders already fill the limit by themselves.
-  const filled = (engine: Engine, size: number) => engine === "x264" || engine === "ffmpeg" || !options.sizeTarget || size >= options.sizeTarget * 0.95;
+  const filled = (engine: Engine, size: number) => engine === "x264" || engine === "vp9" || engine === "ffmpeg" || !options.sizeTarget || size >= options.sizeTarget * 0.95;
   for (let attempt = 0; attempt < MAX_SIZE_RETRIES && (produced > limit || !filled(best.engine, produced)); attempt++) {
     const aim = Math.min(limit * 0.95, options.sizeTarget ? options.sizeTarget * 0.98 : Infinity);
     const before = produced;

@@ -3,19 +3,21 @@ import type { EditOptions } from "@/lib/formats";
 import { measureSpeed, partCount, presetFor, recordSpeed } from "@/lib/encode-speed";
 import { INPUT_FORMATS } from "./fast-media";
 import { cssFilterFor, quarterTurns } from "./native";
-import { X264Pool, workerCount } from "./x264-pool";
-import { muxParts, prepareAudio } from "./x264-mux";
-import type { EncodedPart, EncodeTask, PassStats, PictureJob, X264Preset } from "./x264-types";
+import { ByteBalance } from "./byte-balance";
+import { EncodePool, workerCount, type OnFrames } from "./encode-pool";
+import { muxParts, prepareAudio } from "./part-mux";
+import { codecFor, type Codec, type EncodedPart, type EncodeTask, type PassStats, type PictureJob } from "./encode-types";
 
 /**
  * The best picture for a given size, as fast as the computer allows.
  *
- * The clip is cut into parts that are encoded side by side, one per core. A
- * quick first pass measures every part at the same quality, which tells how the
- * bytes should be shared out; the second pass writes the parts at that share.
+ * The clip is cut into parts that are encoded side by side, one per core, by
+ * x264 or for WEBM by VP9. A quick first pass measures every part, which tells
+ * how the bytes should be shared out; the second pass writes the parts at that
+ * share.
  */
 
-export interface X264Request {
+export interface EncodeRequest {
   file: File;
   target: string;
   /** From the planner, so bitrate, size and frame rate are settled. */
@@ -31,16 +33,20 @@ const AIM = 0.985;
 const CLOSE_ENOUGH = 0.98;
 const MAX_CORRECTIONS = 2;
 /** Most one part's size is changed by a correction, so parts never differ visibly. */
-const MAX_STEP = 0.12;
+const MAX_STEP = 0.2;
 /** Second-pass work per frame, counted in first-pass frames. */
-const SECOND_PASS_COST = 2.4;
-const MUX_BYTES_PER_FRAME = 14;
+const SECOND_PASS_COST: Record<Codec, number> = { x264: 2.4, vp9: 6.5 };
+/** VP9 takes so long per frame that evenly filled cores matter more than quick seeking. */
+const CUT_SLACK: Record<Codec, number> = { x264: 0.2, vp9: 0.04 };
+const MUX_BYTES_PER_FRAME: Record<Codec, number> = { x264: 14, vp9: 10 };
 /** Quality at which a smaller picture starts to look better than a blockier one. */
 const MAX_CRF = 33;
 const SAMPLE_CRF = 28;
+/** Size trials run on x264; VP9 then needs this much less for the same picture. */
+const VP9_SAVING = 1.35;
 
-const WRITABLE = new Set(["mp4", "mov", "mkv"]);
-export const x264Supports = (ext: string, target: string, options: EditOptions) =>
+const WRITABLE = new Set(["mp4", "mov", "mkv", "webm"]);
+export const bestEncodeSupports = (ext: string, target: string, options: EditOptions) =>
   typeof window !== "undefined" && "VideoDecoder" in window && "OffscreenCanvas" in window &&
   INPUT_FORMATS.includes(ext) && WRITABLE.has(target) && !!options.videoBitrate && !options.transparencyColor;
 
@@ -52,7 +58,7 @@ interface Part {
 
 /** One job owns every core, so others wait their turn. */
 let turn: Promise<unknown> = Promise.resolve();
-export function encodeX264(request: X264Request): Promise<Blob> {
+export function encodeBest(request: EncodeRequest): Promise<Blob> {
   const job = turn.then(() => encodeWithinMemory(request));
   turn = job.catch(() => undefined);
   return job;
@@ -61,7 +67,7 @@ export function encodeX264(request: X264Request): Promise<Blob> {
 /** Running out of memory shows up as any of these, in the encoder or in the decoder. */
 const SHORT_OF_MEMORY = /malloc|memory|decod|could not start|stopped responding|crashed/i;
 
-async function encodeWithinMemory(request: X264Request) {
+async function encodeWithinMemory(request: EncodeRequest) {
   for (let share = 1; ; share /= 2) {
     try {
       return await encode(request, share);
@@ -79,25 +85,27 @@ function parseSize(size: string) {
   return { width: even(width), height: even(height) };
 }
 
-/** Cuts the clip into parts, at the source's own key frames where one is near. */
-async function cutParts(track: InputVideoTrack, start: number, end: number, count: number): Promise<Part[]> {
+/** Cuts the clip into parts, at the source's own key frames where one is within `slack` of a part. */
+async function cutParts(track: InputVideoTrack, start: number, end: number, count: number, slack: number): Promise<Part[]> {
   const { EncodedPacketSink } = await import("mediabunny");
   const length = (end - start) / count;
   const sink = new EncodedPacketSink(track);
   const cuts = [start];
   for (let i = 1; i < count; i++) {
     const ideal = start + i * length;
-    const key = (await sink.getKeyPacket(ideal + length * 0.2))?.timestamp ?? ideal;
-    cuts.push(Math.abs(key - ideal) <= length * 0.2 ? key : ideal);
+    const key = (await sink.getKeyPacket(ideal + length * slack))?.timestamp ?? ideal;
+    cuts.push(Math.abs(key - ideal) <= length * slack ? key : ideal);
   }
   return cuts.map((from, i) => ({ from, to: cuts[i + 1] ?? end, first: i === 0 }));
 }
 
-async function encode({ file, target, options, audio: encodeAudio, onProgress }: X264Request, share: number): Promise<Blob> {
+async function encode({ file, target, options, audio: encodeAudio, onProgress }: EncodeRequest, share: number): Promise<Blob> {
   const began = performance.now();
+  const codec = codecFor(target);
+  const secondCost = SECOND_PASS_COST[codec];
   const mb = await import("mediabunny");
   const input = new mb.Input({ source: new mb.BlobSource(file), formats: mb.ALL_FORMATS });
-  let pool: X264Pool | undefined;
+  let pool: EncodePool | undefined;
   try {
     const track = await input.getPrimaryVideoTrack();
     if (!track || !(await track.canDecode())) throw new Error("This browser cannot decode the video.");
@@ -122,13 +130,15 @@ async function encode({ file, target, options, audio: encodeAudio, onProgress }:
     });
 
     // The pool is sized for the largest picture tried.
-    const sound = prepareAudio(file, options, { start: origin, end }, encodeAudio);
+    const sound = prepareAudio(file, codec, options, { start: origin, end }, encodeAudio);
     sound.catch(() => undefined);
-    const measured = await measureSpeed();
-    const workers = Math.max(1, Math.floor(workerCount(size.width, size.height) * share));
-    const crew = (pool = new X264Pool(workers));
-    let softwareDecode = false;
-    const run = async (task: Omit<EncodeTask, "kind" | "file" | "origin" | "speed" | "fps" | "maxFps" | "softwareDecode">, onFrames?: (count: number) => void) => {
+    const measured = await measureSpeed(codec);
+    const workers = Math.max(1, Math.floor(workerCount(codec, size.width, size.height, track.codedWidth * track.codedHeight) * share));
+    let crew = new EncodePool(options.sizeTrial ? "x264" : codec, workers);
+    pool = crew;
+    // Graphics hardware can give up halfway, and decoding is a sliver of the work next to VP9.
+    let softwareDecode = codec === "vp9";
+    const run = async (task: Omit<EncodeTask, "kind" | "file" | "origin" | "speed" | "fps" | "maxFps" | "softwareDecode">, onFrames?: OnFrames) => {
       const attempt = (software: boolean) => crew.run({ kind: "encode", file, origin, speed, fps, maxFps, softwareDecode: software, ...task }, onFrames);
       if (softwareDecode) return attempt(true);
       try {
@@ -141,17 +151,23 @@ async function encode({ file, target, options, audio: encodeAudio, onProgress }:
       }
     };
 
-    if (options.sizeTrial) size = await pickSize(options, size, (frame, from, to) =>
-      run({ picture: picture(frame), preset: "faster", from, to, first: false, pass: 1, rate: SAMPLE_CRF, peak: 0 }));
+    if (options.sizeTrial) {
+      size = await pickSize(options, size, codec === "vp9" ? VP9_SAVING : 1, (frame, from, to) =>
+        run({ picture: picture(frame), preset: "faster", from, to, first: false, pass: 1, rate: SAMPLE_CRF, peak: 0 }));
+      if (crew.codec !== codec) {
+        crew.destroy();
+        pool = crew = new EncodePool(codec, workers);
+      }
+    }
 
     const clip = { ...size, fps, duration: seconds, videoBitrate: options.videoBitrate as number };
-    const preset: X264Preset = presetFor(clip, measured);
-    const parts = await cutParts(track, origin, end, partCount(clip, workers));
+    const preset = presetFor(codec, clip, measured);
+    const parts = await cutParts(track, origin, end, partCount(clip, workers), CUT_SLACK[codec]);
 
     // Progress counts frames, weighted by how long each pass takes.
     const expected = seconds * fps;
     let done = 0;
-    let total = expected * (1 + SECOND_PASS_COST);
+    let total = expected * (1 + secondCost);
     const advance = (weight: number) => (count: number) => {
       done += count * weight;
       onProgress?.(Math.min(99, Math.round((done / total) * 100)));
@@ -165,29 +181,40 @@ async function encode({ file, target, options, audio: encodeAudio, onProgress }:
       run({ ...part, picture: picture(size), preset, pass: 1, rate: firstRate, peak: 0 }, advance(1))));
     const frames = firstPass.reduce((sum, part) => sum + part.frames, 0);
     if (!frames) throw new Error("No frames were decoded.");
-    total = frames * (1 + SECOND_PASS_COST);
+    total = frames * (1 + secondCost);
 
     const audio = await sound;
     const limit = options.targetSizeMB ? options.targetSizeMB * MB : Infinity;
-    const fixed = (audio ? audio.bytes + audio.packets.length * 8 : 0) + frames * MUX_BYTES_PER_FRAME + 2000;
+    const fixed = (audio ? audio.bytes + audio.packets.length * 8 : 0) + frames * MUX_BYTES_PER_FRAME[codec] + 2000;
     const aim = Math.min(limit * AIM, options.sizeTarget ?? Infinity);
     const videoBytes = Number.isFinite(aim) ? Math.max(aim - fixed, 1000) : ((options.videoBitrate as number) * seconds) / 8;
-    const measuredBytes = firstPass.reduce((sum, part) => sum + part.bytes, 0);
+    const weights = firstPass.reduce((sum, part) => sum + part.weight, 0);
 
-    const spans = parts.map((part) => (part.to - part.from) / speed);
-    const goals = firstPass.map((part) => (part.bytes / measuredBytes) * videoBytes);
+    // VP9 is told a steady frame rate, so its seconds are counted in frames.
+    const spans = parts.map((part, i) => (codec === "vp9" ? firstPass[i].frames / fps : (part.to - part.from) / speed));
+    const goals = firstPass.map((part) => (part.weight / weights) * videoBytes);
     const rate = (i: number) => (goals[i] * 8) / spans[i] / 1000;
-    const peak = Math.max(...goals.map((_, i) => rate(i))) * 1.3;
-    const write = (i: number) => run(
-      { ...parts[i], picture: picture(size), preset, pass: 2, rate: rate(i), peak, stats: firstPass[i].stats as PassStats },
-      advance(SECOND_PASS_COST)
-    );
-    const filled = firstPass.map((part, i) => i).filter((i) => firstPass[i].frames);
+    const filled = firstPass.map((_, i) => i).filter((i) => firstPass[i].frames);
+    const peak = Math.max(...filled.map(rate)) * 1.3;
+    const balance = new ByteBalance();
+    const write = async (i: number, balanced: boolean) => {
+      const count = advance(secondCost);
+      const part = await run(
+        { ...parts[i], picture: picture(size), preset, pass: 2, rate: rate(i), peak, stats: firstPass[i].stats as PassStats },
+        (frameCount, steer) => {
+          count(frameCount);
+          if (balanced && codec === "vp9") balance.progress(i, frameCount, steer);
+        }
+      );
+      if (balanced) balance.finish(i, part.bytes);
+      return part;
+    };
     // The heaviest parts start first, so none is left running alone at the end.
     const made: EncodedPart[] = [];
-    await Promise.all([...filled].sort((a, b) => goals[b] - goals[a]).map(async (i) => { made[i] = await write(i); }));
+    for (const i of filled) balance.start(i, goals[i], firstPass[i].frames);
+    await Promise.all([...filled].sort((a, b) => goals[b] - goals[a]).map(async (i) => { made[i] = await write(i, true); }));
 
-    const build = () => muxParts(target, filled.map((i) => made[i]), audio, { ...size, end: seconds });
+    const build = () => muxParts(target, codec, filled.map((i) => made[i]), audio, { ...size, fps, end: seconds });
     let best = await build();
     for (let round = 0; Number.isFinite(aim) && round < MAX_CORRECTIONS; round++) {
       const miss = aim - best.size;
@@ -202,11 +229,12 @@ async function encode({ file, target, options, audio: encodeAudio, onProgress }:
         room += made[i].bytes * MAX_STEP;
       }
       const change = miss / chosen.reduce((sum, i) => sum + made[i].bytes, 0);
-      total += chosen.reduce((sum, i) => sum + made[i].frames, 0) * SECOND_PASS_COST;
+      total += chosen.reduce((sum, i) => sum + made[i].frames, 0) * secondCost;
       const before = [...made];
       await Promise.all(chosen.map(async (i) => {
         goals[i] *= Math.max(0.3, 1 + change);
-        made[i] = await write(i);
+        // Parts miss their goal the same way twice, so the goal moves by what the size should, without steering.
+        made[i] = await write(i, false);
       }));
       const next = await build();
       const better = next.size <= limit ? best.size > limit || next.size > best.size : next.size < best.size;
@@ -217,8 +245,8 @@ async function encode({ file, target, options, audio: encodeAudio, onProgress }:
     }
 
     const took = (performance.now() - began) / 1000;
-    recordSpeed(clip, preset, took);
-    console.info(`[Convert] x264 ${preset} ${size.width}x${size.height}, ${frames} frames, ${filled.length} parts on ${workers} workers, ${(best.size / MB).toFixed(2)} MB in ${took.toFixed(1)}s`);
+    recordSpeed(codec, clip, preset, took);
+    console.info(`[Convert] ${codec} ${preset} ${size.width}x${size.height}, ${frames} frames, ${filled.length} parts on ${workers} workers, ${(best.size / MB).toFixed(2)} MB in ${took.toFixed(1)}s`);
     return best;
   } finally {
     pool?.destroy();
@@ -230,12 +258,13 @@ async function encode({ file, target, options, audio: encodeAudio, onProgress }:
 async function pickSize(
   options: EditOptions,
   fallback: { width: number; height: number },
+  saving: number,
   sample: (size: { width: number; height: number }, from: number, to: number) => Promise<EncodedPart>
 ) {
   const trial = options.sizeTrial;
   if (!trial) return fallback;
   const sizes = trial.sizes.map(parseSize);
-  const budget = ((options.videoBitrate as number) / 8) * trial.length * trial.starts.length * (1 / (options.speed || 1));
+  const budget = ((options.videoBitrate as number) / 8) * trial.length * trial.starts.length * (saving / (options.speed || 1));
   const needed = await Promise.all(sizes.map(async (size) => {
     const parts = await Promise.all(trial.starts.map((from) => sample(size, from, from + trial.length)));
     const bytes = parts.reduce((sum, part) => sum + part.bytes, 0);

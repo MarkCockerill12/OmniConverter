@@ -42,6 +42,8 @@ export interface VideoPlan {
 const MB = 1024 * 1024;
 const VIDEO_CONTAINERS = new Set(["mp4", "mov", "mkv", "webm", "avi"]);
 const H264_CONTAINERS = new Set(["mp4", "mov", "mkv"]);
+const WEBM_VIDEO = new Set(["vp8", "vp9", "av1"]);
+const WEBM_AUDIO = new Set(["opus", "vorbis"]);
 /** Codecs that need noticeably fewer bits than H.264 for the same picture. */
 const EFFICIENT_CODECS = new Set(["hevc", "vp9", "av1"]);
 
@@ -78,9 +80,9 @@ export function hasRateControl(options: EditOptions) {
 /** A size limit is a promise of the best picture that fits, so the software encoder is its default. */
 export const wantsBestQuality = (options: EditOptions) => options.bestQuality ?? !!options.targetSizeMB;
 
-/** The software encoder writes H.264 only. */
+/** The software encoders write H.264, and VP9 for WEBM. */
 export function usesBestQuality(options: EditOptions, target: string) {
-  return wantsBestQuality(options) && hasRateControl(options) && H264_CONTAINERS.has(target.toLowerCase());
+  return wantsBestQuality(options) && hasRateControl(options) && (H264_CONTAINERS.has(target.toLowerCase()) || target.toLowerCase() === "webm");
 }
 
 const even = (value: number) => Math.max(2, Math.round(value / 2) * 2);
@@ -122,7 +124,7 @@ function changesSound(o: EditOptions) {
 
 function canCopyAudio(probe: MediaProbe, target: string, options: EditOptions) {
   if (!probe.audioCodec || changesSound(options)) return false;
-  return target === "webm" ? ["opus", "vorbis"].includes(probe.audioCodec) : probe.audioCodec === "aac";
+  return target === "webm" ? WEBM_AUDIO.has(probe.audioCodec) : probe.audioCodec === "aac";
 }
 
 /** Audio gives way first on tiny budgets, where every kilobit shows in the picture. */
@@ -153,7 +155,9 @@ export function planVideo(probe: MediaProbe, request: EditOptions, targetFormat:
   const hasAudio = !!probe.audioCodec && !options.mute;
 
   // Already small enough and playable everywhere: re-encoding could only hurt.
-  const compatible = h264 && probe.videoCodec === "avc" && (!hasAudio || probe.audioCodec === "aac");
+  const compatible = target === "webm"
+    ? WEBM_VIDEO.has(probe.videoCodec ?? "") && (!hasAudio || WEBM_AUDIO.has(probe.audioCodec ?? ""))
+    : h264 && probe.videoCodec === "avc" && (!hasAudio || probe.audioCodec === "aac");
   if (options.targetSizeMB && probe.size <= limitBytes * 0.99 && compatible && !changesPicture(options) && !options.maxShortSide && !changesSound(options)) {
     return {
       mode: "copy", ...source, fps: probe.fps, duration,

@@ -1,14 +1,8 @@
-import { ALL_FORMATS, BlobSource, Input, VideoSampleSink } from "mediabunny";
 import createX264, { type X264Module } from "./x264/x264.mjs";
-import { FrameLoader } from "./x264-frames";
-import type { EncodedPart, EncodeTask, PassStats, X264Reply, X264Task } from "@/lib/conversion/x264-types";
+import { serveEncoder, type PartEncoder, type Settings } from "./part-encoder";
+import type { EncodedPart, PassStats } from "@/lib/conversion/encode-types";
 
-/**
- * Encodes one part of a clip with x264 on this worker's core.
- *
- * Several of these run side by side, each on its own stretch of the video, so
- * the whole processor is used without shared memory.
- */
+/** Encodes one part of a clip as H.264 on this worker's core. */
 
 const TICKS = 90_000;
 const STATS = "/stats";
@@ -16,23 +10,11 @@ const TREE = "/stats.mbtree";
 const NAL_SPS = 7;
 const NAL_PPS = 8;
 
-let loading: Promise<X264Module> | undefined;
 /** What x264 last complained about. */
 let complaint = "";
 
-interface Settings {
-  width: number;
-  height: number;
-  fps: number;
-  preset: string;
-  pass: 1 | 2;
-  rate: number;
-  peak: number;
-  stats?: PassStats;
-}
-
 /** Feeds frames that are already loaded into the encoder and collects what comes out. */
-class Encoder {
+class Encoder implements PartEncoder {
   private chunks: Uint8Array[] = [];
   private sizes: number[] = [];
   private times: number[] = [];
@@ -47,7 +29,7 @@ class Encoder {
     const { width, height, fps, preset, pass, rate, peak, stats } = settings;
     if (pass === 2 && stats) {
       x264.FS.writeFile(STATS, stats.frames);
-      x264.FS.writeFile(TREE, stats.tree);
+      x264.FS.writeFile(TREE, stats.tree as Uint8Array);
     }
     const opened = x264.ccall("enc_open", "number", ["string", ...Array(8).fill("number")] as ("string" | "number")[], [
       preset, width, height, Math.round(fps * 1000), 1000, pass, pass === 2 ? rate : 0, pass === 1 ? rate : 0, peak,
@@ -62,6 +44,8 @@ class Encoder {
       if (x264._enc_nal_type(i) === NAL_PPS) this.pps = nal;
     }
   }
+
+  get finished() { return this.frames; }
 
   encode(time: number) {
     // Two frames on the same tick would break the stream.
@@ -90,44 +74,7 @@ class Encoder {
     for (const chunk of this.chunks) { data.set(chunk, at); at += chunk.length; }
     const stats = this.settings.pass === 1 ? { frames: this.x264.FS.readFile(STATS), tree: this.x264.FS.readFile(TREE) } : undefined;
     const { bytes, frames, sizes, times, keys, sps, pps } = this;
-    return { bytes, frames, stats, data, sizes, times, keys, sps, pps };
-  }
-}
-
-async function encodePart(x264: X264Module, task: EncodeTask, onFrames: (count: number) => void) {
-  const { from, to, first, origin, speed, maxFps, picture } = task;
-  const input = new Input({ source: new BlobSource(task.file), formats: ALL_FORMATS });
-  const loader = new FrameLoader(x264, picture);
-  try {
-    const track = await input.getPrimaryVideoTrack();
-    if (!track) throw new Error("No video track");
-    const sink = new VideoSampleSink(track, task.softwareDecode ? { hardwareAcceleration: "prefer-software" } : undefined);
-    const encoder = new Encoder(x264, { ...picture, fps: task.fps, preset: task.preset, pass: task.pass, rate: task.rate, peak: task.peak, stats: task.stats });
-    const slot = (time: number) => Math.floor(time * (maxFps ?? 0) + 0.25);
-    // Each part decides alone which frames to drop, so it assumes a regular frame before its first.
-    let previous: number | undefined;
-    for await (const sample of sink.samples(from, to)) {
-      try {
-        if (!first && sample.timestamp < from - 1e-6) continue;
-        const time = Math.max(0, (sample.timestamp - origin) / speed);
-        if (maxFps) {
-          const before = previous ?? (first ? -1 : time - sample.duration / speed);
-          previous = time;
-          if (slot(before) === slot(time)) continue;
-        }
-        await loader.load(sample, time);
-        encoder.encode(time);
-        if (encoder.frames % 8 === 0) onFrames(8);
-      } finally {
-        sample.close();
-      }
-    }
-    const part = encoder.finish();
-    onFrames(part.frames % 8);
-    return part;
-  } finally {
-    loader.dispose();
-    input.dispose();
+    return { bytes, frames, weight: bytes, stats, data, sizes, times, keys, sps, pps };
   }
 }
 
@@ -159,17 +106,4 @@ function bench(x264: X264Module) {
   return part as EncodedPart;
 }
 
-const reply = (message: X264Reply, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(message, transfer);
-
-self.onmessage = async (event: MessageEvent<{ id: number; task: X264Task }>) => {
-  const { id, task } = event.data;
-  try {
-    const x264 = await (loading ??= createX264({ printErr: (line) => { complaint = line; } }));
-    const part = task.kind === "bench" ? bench(x264) : await encodePart(x264, task, (count) => reply({ id, type: "frames", count }));
-    reply({ id, type: "done", part }, [part.data.buffer]);
-  } catch (error) {
-    // The encoder may be half open; the next task gets a fresh one.
-    loading = undefined;
-    reply({ id, type: "error", message: error instanceof Error ? error.message : String(error) });
-  }
-};
+serveEncoder({ load: () => createX264({ printErr: (line) => { complaint = line; } }), open: (x264, settings) => new Encoder(x264, settings), bench });

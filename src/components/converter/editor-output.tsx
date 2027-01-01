@@ -5,6 +5,7 @@ import { Check, Ruler, Sparkles, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PRESETS, type Category, type EditOptions, type Preset } from "@/lib/formats";
 import { planVideo, usesBestQuality, wantsBestQuality, type MediaProbe, type VideoPlan } from "@/lib/video-plan";
+import { codecFor, type Codec } from "@/lib/conversion/encode-types";
 import { encodeSeconds, knownSpeed, measureSpeed } from "@/lib/encode-speed";
 import { EditorSection, HINT_CLASS, Slider, Toggle } from "./editor-parts";
 
@@ -67,15 +68,15 @@ function formatBytes(bytes: number) {
 }
 
 /** This computer's encoding speed, measured the first time it is needed. */
-function useEncodeSpeed(enabled: boolean) {
+function useEncodeSpeed(codec: Codec, enabled: boolean) {
   const [speed, setSpeed] = useState<number>();
   useEffect(() => {
     if (!enabled) return;
     let stale = false;
-    setSpeed(knownSpeed());
-    measureSpeed().then((value) => { if (!stale) setSpeed(value); }).catch(() => { /* no estimate, conversion is unaffected */ });
+    setSpeed(knownSpeed(codec));
+    measureSpeed(codec).then((value) => { if (!stale) setSpeed(value); }).catch(() => { /* no estimate, conversion is unaffected */ });
     return () => { stale = true; };
-  }, [enabled]);
+  }, [codec, enabled]);
   return speed;
 }
 
@@ -91,8 +92,9 @@ export function OutputSizeSection({ options, patch, targetFormat, plan }: {
 }) {
   const canImprove = usesBestQuality({ ...options, bestQuality: true }, targetFormat);
   const enabled = canImprove && wantsBestQuality(options);
-  const speed = useEncodeSpeed(enabled && plan?.mode === "encode");
-  const wait = !enabled || !plan ? "" : speed ? ` Takes ${formatWait(encodeSeconds(plan, speed))} on this computer.` : " Measuring how fast this computer is...";
+  const codec = codecFor(targetFormat);
+  const speed = useEncodeSpeed(codec, enabled && plan?.mode === "encode");
+  const wait = !enabled || !plan ? "" : speed ? ` Takes ${formatWait(encodeSeconds(codec, plan, speed))} on this computer.` : " Measuring how fast this computer is...";
   return (
     <EditorSection title="Output Size" icon={<Ruler className="w-4 h-4" />}>
       <div className="space-y-5">

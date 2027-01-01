@@ -33,6 +33,7 @@ const ENGINE_LABELS: Record<Engine, string> = {
   native: "Instant",
   webcodecs: "GPU",
   x264: "CPU",
+  vp9: "CPU",
   ffmpeg: "WASM",
   three: "3D",
   document: "DOC",

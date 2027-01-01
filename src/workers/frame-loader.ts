@@ -1,7 +1,15 @@
 import type { VideoSample } from "mediabunny";
-import type { X264Module } from "./x264/x264.mjs";
-import type { PictureJob } from "@/lib/conversion/x264-types";
+import type { PictureJob } from "@/lib/conversion/encode-types";
 import { drawSubtitle } from "@/lib/conversion/subtitle-draw";
+
+/** What both encoder modules share: memory, and a way to hand over a picture. */
+export interface PictureModule {
+  HEAPU8: Uint8Array;
+  _enc_load_yuv(y: number, yStride: number, u: number, uStride: number, v: number, vStride: number, width: number, height: number, nv12: number): void;
+  _enc_load_rgba(pixels: number): void;
+  _malloc(bytes: number): number;
+  _free(pointer: number): void;
+}
 
 /**
  * Hands decoded frames to the encoder.
@@ -14,12 +22,12 @@ export class FrameLoader {
   private size = 0;
   private ctx: OffscreenCanvasRenderingContext2D | null = null;
 
-  constructor(private x264: X264Module, private job: PictureJob) {}
+  constructor(private module: PictureModule, private job: PictureJob) {}
 
   private reserve(bytes: number) {
     if (bytes > this.size) {
-      this.x264._free(this.buffer);
-      this.buffer = this.x264._malloc(bytes);
+      this.module._free(this.buffer);
+      this.buffer = this.module._malloc(bytes);
       if (!this.buffer) throw new Error("Out of memory");
       this.size = bytes;
     }
@@ -33,7 +41,7 @@ export class FrameLoader {
   }
 
   dispose() {
-    this.x264._free(this.buffer);
+    this.module._free(this.buffer);
     this.buffer = this.size = 0;
   }
 
@@ -49,12 +57,12 @@ export class FrameLoader {
 
   private async loadYuv(sample: VideoSample) {
     const at = this.reserve(sample.allocationSize());
-    const planes = await sample.copyTo(this.x264.HEAPU8.subarray(at, at + this.size));
+    const planes = await sample.copyTo(this.module.HEAPU8.subarray(at, at + this.size));
     const { width, height } = sample.visibleRect;
     const nv12 = sample.format === "NV12";
     const [y, u] = planes;
     const v = nv12 ? u : planes[2];
-    this.x264._enc_load_yuv(at + y.offset, y.stride, at + u.offset, u.stride, at + v.offset, v.stride, width, height, nv12 ? 1 : 0);
+    this.module._enc_load_yuv(at + y.offset, y.stride, at + u.offset, u.stride, at + v.offset, v.stride, width, height, nv12 ? 1 : 0);
   }
 
   private loadCanvas(sample: VideoSample, time: number) {
@@ -87,7 +95,7 @@ export class FrameLoader {
     if (subtitles?.length) drawSubtitle(ctx, subtitles, time, width, height);
 
     const at = this.reserve(width * height * 4);
-    this.x264.HEAPU8.set(ctx.getImageData(0, 0, width, height).data, at);
-    this.x264._enc_load_rgba(at);
+    this.module.HEAPU8.set(ctx.getImageData(0, 0, width, height).data, at);
+    this.module._enc_load_rgba(at);
   }
 }

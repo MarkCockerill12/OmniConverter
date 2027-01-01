@@ -1,12 +1,13 @@
-import type { EncodedPacket, InputAudioTrack } from "mediabunny";
+import type { AudioCodec, EncodedPacket, InputAudioTrack } from "mediabunny";
 import type { EditOptions } from "@/lib/formats";
 import { pcmShapeFor } from "@/lib/compression";
 import { buildOutputFormat, OUTPUT_MIME } from "./fast-media";
-import type { EncodedPart } from "./x264-types";
+import type { Codec, EncodedPart } from "./encode-types";
 
 /** Puts encoded video parts and their sound into one file. */
 
 export interface Soundtrack {
+  codec: AudioCodec;
   packets: EncodedPacket[];
   config: AudioDecoderConfig;
   bytes: number;
@@ -20,7 +21,7 @@ function needsFilters(o: EditOptions) {
 async function readPackets(track: InputAudioTrack, start: number, end: number): Promise<Soundtrack> {
   const mb = await import("mediabunny");
   const config = await track.getDecoderConfig();
-  if (!config) throw new Error("The audio track cannot be read.");
+  if (!config || !track.codec) throw new Error("The audio track cannot be read.");
   const packets: EncodedPacket[] = [];
   let bytes = 0;
   for await (const packet of new mb.EncodedPacketSink(track).packets()) {
@@ -31,12 +32,13 @@ async function readPackets(track: InputAudioTrack, start: number, end: number): 
     packets.push(packet.clone({ timestamp: Math.max(0, time) }));
     bytes += packet.byteLength;
   }
-  return { packets, config, bytes };
+  return { codec: track.codec, packets, config, bytes };
 }
 
-/** The sound as AAC packets: untouched when it may stay, re-encoded otherwise. */
+/** The sound as AAC packets, or Opus beside VP9: untouched when it may stay, re-encoded otherwise. */
 export async function prepareAudio(
   file: File,
+  video: Codec,
   options: EditOptions,
   range: { start: number; end: number },
   encodeWithFfmpeg: (options: EditOptions) => Promise<Blob>
@@ -48,17 +50,19 @@ export async function prepareAudio(
   try {
     const track = await input.getPrimaryAudioTrack();
     if (!track) return null;
-    if (options.copyAudio && track.codec === "aac") return await readPackets(track, range.start, range.end);
+    const codec = video === "vp9" ? "opus" : "aac";
+    const keeps = video === "vp9" ? ["opus", "vorbis"] : ["aac"];
+    if (options.copyAudio && keeps.includes(track.codec ?? "")) return await readPackets(track, range.start, range.end);
 
     const bitrate = (parseInt(options.audioBitrate || "128k", 10) || 128) * 1000;
     let encoded: Blob;
-    if (!needsFilters(options) && (await track.canDecode()) && (await mb.canEncodeAudio("aac", { bitrate }))) {
-      const output = new mb.Output({ format: new mb.Mp4OutputFormat(), target: new mb.BufferTarget() });
-      const { sampleRate } = options.compression ? pcmShapeFor("m4a", options.compression) : { sampleRate: undefined };
+    if (!needsFilters(options) && (await track.canDecode()) && (await mb.canEncodeAudio(codec, { bitrate }))) {
+      const output = new mb.Output({ format: codec === "opus" ? new mb.WebMOutputFormat() : new mb.Mp4OutputFormat(), target: new mb.BufferTarget() });
+      const { sampleRate } = codec === "aac" && options.compression ? pcmShapeFor("m4a", options.compression) : { sampleRate: undefined };
       const conversion = await mb.Conversion.init({
         input, output, video: { discard: true }, trim: range, showWarnings: false,
         audio: {
-          codec: "aac", quality: new mb.Quality({ bitrate }), forceTranscode: true,
+          codec, quality: new mb.Quality({ bitrate }), forceTranscode: true,
           ...(options.mono ? { numberOfChannels: 1 } : {}), ...(sampleRate ? { sampleRate } : {}),
         },
       });
@@ -86,14 +90,19 @@ export async function prepareAudio(
 
 /** Parts may only differ in the level byte, which follows each part's own bitrate. */
 function commonHeaders(parts: EncodedPart[]) {
-  const sps = parts[0].sps.slice();
-  for (const part of parts) {
+  const headers = parts.map(({ sps, pps }) => {
+    if (!sps || !pps) throw new Error("The stream headers are missing.");
+    return { sps, pps };
+  });
+  const sps = headers[0].sps.slice();
+  const pps = headers[0].pps;
+  for (const part of headers) {
     const same = part.sps.length === sps.length && part.sps.every((byte, i) => i === 3 || byte === sps[i]) &&
-      part.pps.length === parts[0].pps.length && part.pps.every((byte, i) => byte === parts[0].pps[i]);
+      part.pps.length === pps.length && part.pps.every((byte, i) => byte === pps[i]);
     if (!same) throw new Error("The encoded parts do not match.");
     sps[3] = Math.max(sps[3], part.sps[3]);
   }
-  return { sps, pps: parts[0].pps };
+  return { sps, pps };
 }
 
 function avcConfig(sps: Uint8Array, pps: Uint8Array) {
@@ -105,20 +114,43 @@ function avcConfig(sps: Uint8Array, pps: Uint8Array) {
   ]);
 }
 
-export async function muxParts(target: string, parts: EncodedPart[], audio: Soundtrack | null, clip: { width: number; height: number; end: number }) {
+interface Clip {
+  width: number;
+  height: number;
+  fps: number;
+  end: number;
+}
+
+const hex = (byte: number) => byte.toString(16).padStart(2, "0");
+
+/** VP9 levels by the luma samples a second and the picture size they allow. */
+const VP9_LEVELS: [level: number, rate: number, size: number][] = [
+  [31, 36_864_000, 983_040], [40, 83_558_400, 2_228_224], [41, 160_432_128, 2_228_224],
+  [50, 311_951_360, 8_912_896], [51, 588_251_136, 8_912_896], [52, 1_176_502_272, 8_912_896],
+];
+
+/** How players are told to set up their decoder. */
+function streamConfig(codec: Codec, parts: EncodedPart[], { width, height, fps }: Clip): Pick<VideoDecoderConfig, "codec" | "description"> {
+  if (codec === "vp9") {
+    const size = width * height;
+    const level = VP9_LEVELS.find(([, rate, most]) => size * fps <= rate && size <= most)?.[0] ?? 62;
+    return { codec: `vp09.00.${level}.08` };
+  }
+  const { sps, pps } = commonHeaders(parts);
+  return { codec: `avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`, description: avcConfig(sps, pps) };
+}
+
+export async function muxParts(target: string, codec: Codec, parts: EncodedPart[], audio: Soundtrack | null, clip: Clip) {
   const mb = await import("mediabunny");
   const output = new mb.Output({ format: await buildOutputFormat(target), target: new mb.BufferTarget() });
-  const video = new mb.EncodedVideoPacketSource("avc");
+  const video = new mb.EncodedVideoPacketSource(codec === "vp9" ? "vp9" : "avc");
   output.addVideoTrack(video);
-  const sound = audio ? new mb.EncodedAudioPacketSource("aac") : null;
+  const sound = audio ? new mb.EncodedAudioPacketSource(audio.codec) : null;
   if (sound) output.addAudioTrack(sound);
   await output.start();
 
-  const { sps, pps } = commonHeaders(parts);
-  const hex = (byte: number) => byte.toString(16).padStart(2, "0");
   const decoderConfig: VideoDecoderConfig = {
-    codec: `avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`,
-    codedWidth: clip.width, codedHeight: clip.height, description: avcConfig(sps, pps),
+    ...streamConfig(codec, parts, clip), codedWidth: clip.width, codedHeight: clip.height,
     colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false },
   };
 

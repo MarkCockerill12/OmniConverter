@@ -1,6 +1,7 @@
+import type { PictureModule } from "../frame-loader";
+
 /** The Emscripten module built by encoder/build.sh. */
-export interface X264Module {
-  HEAPU8: Uint8Array;
+export interface X264Module extends PictureModule {
   FS: { readFile(path: string): Uint8Array; writeFile(path: string, data: Uint8Array): void };
   ccall(name: string, returns: "number" | null, types: ("number" | "string")[], args: (number | string)[]): number;
   _enc_headers(): number;
@@ -13,9 +14,5 @@ export interface X264Module {
   _enc_pts(): number;
   _enc_key(): number;
   _enc_close(): void;
-  _enc_load_yuv(y: number, yStride: number, u: number, uStride: number, v: number, vStride: number, width: number, height: number, nv12: number): void;
-  _enc_load_rgba(pixels: number): void;
-  _malloc(bytes: number): number;
-  _free(pointer: number): void;
 }
 export default function createX264(options?: { printErr?: (line: string) => void }): Promise<X264Module>;

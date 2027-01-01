@@ -10,5 +10,5 @@
     "react/no-unescaped-entities": "off",
     "nextjs/no-img-element": "off"
   },
-  "ignorePatterns": [".next", "node_modules", "src/workers/x264/x264.mjs"]
+  "ignorePatterns": [".next", "node_modules", "src/workers/x264/x264.mjs", "src/workers/vp9/vp9.mjs"]
 }
